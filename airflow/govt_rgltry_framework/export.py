@@ -159,7 +159,7 @@ class ExportLoader:
     def _named(self, exports: dict, scope: Scope, names: list[str], s: ExportSummary) -> list[dict]:
         out = []
         for name in dict.fromkeys(code(n) for n in names):
-            rows = self.conn.execute("SELECT * FROM GOVT_RGLTRY_RequestControl WHERE Btch_ID = %s ORDER BY Req_ID",
+            rows = self.conn.execute("SELECT * FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Btch_ID)) = %s ORDER BY Req_ID",
                                      (code(name),)).fetchall()
             found = [b for b in rows if (b["project_cd"], b["table_nm"]) in exports
                      and scope.covers(b["project_cd"], b["table_nm"], b["run_ty"], b["src_id"])]
@@ -205,8 +205,8 @@ class ExportLoader:
                 return chain
             if b["resolution_ty"] != "CARRY_FORWARD" or not b["reuse_btch_id"]:
                 return []
-            b = self.conn.execute("SELECT * FROM GOVT_RGLTRY_RequestControl WHERE Btch_ID = %s AND Src_ID = %s",
-                                  (b["reuse_btch_id"], b["src_id"])).fetchone()
+            b = self.conn.execute("SELECT * FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Btch_ID)) = %s AND UPPER(TRIM(Src_ID)) = %s",
+                                  (code(b["reuse_btch_id"]), code(b["src_id"]))).fetchone()
         return []
 
     def _export(self, e, b: dict) -> dict:
@@ -214,10 +214,11 @@ class ExportLoader:
         item = {"batch": b["btch_id"], "source": b["src_id"], "run_type": b["run_ty"],
                 "report_dates": f"{_as_date(b['rpt_start_dt_key'])} to {_as_date(b['rpt_end_dt_key'])}",
                 "batch_status": b["req_stat"], "export_table": f"{e.exp_schema_nm}.{e.exp_table_nm}"}
-        period = (b["project_cd"], b["table_nm"], b["src_id"], b["run_ty"], b["rpt_start_dt_key"], b["rpt_end_dt_key"])
+        period = (*map(code, (b["project_cd"], b["table_nm"], b["src_id"], b["run_ty"])), b["rpt_start_dt_key"],
+                  b["rpt_end_dt_key"])
         newest = self.conn.execute(
-            """SELECT * FROM GOVT_RGLTRY_RequestControl WHERE Project_Cd=%s AND Table_Nm=%s AND Src_ID=%s
-                  AND Run_Ty=%s AND Rpt_Start_Dt_Key=%s AND Rpt_End_Dt_Key=%s
+            """SELECT * FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Project_Cd))=%s AND UPPER(TRIM(Table_Nm))=%s
+                  AND UPPER(TRIM(Src_ID))=%s AND UPPER(TRIM(Run_Ty))=%s AND Rpt_Start_Dt_Key=%s AND Rpt_End_Dt_Key=%s
                   AND Resolution_Ty IN ('NEW_FILE', 'CARRY_FORWARD', 'NO_DATA')
                 ORDER BY Req_ID DESC""", period).fetchone()
         keep = self._data_chain(newest) if newest else []
@@ -278,8 +279,8 @@ class ExportLoader:
             marks, kept = db.in_list(kept) if kept else ("", [])
             deleted = self.conn.execute_qmark(
                 f"""DELETE FROM {export} WHERE {by_src} AND {db.ident(exp_batch)} IN (
-                      SELECT Btch_ID FROM GOVT_RGLTRY_RequestControl WHERE Project_Cd=? AND Table_Nm=? AND Src_ID=?
-                         AND Run_Ty=? AND Rpt_Start_Dt_Key=? AND Rpt_End_Dt_Key=?)"""
+                      SELECT Btch_ID FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Project_Cd))=? AND UPPER(TRIM(Table_Nm))=?
+                         AND UPPER(TRIM(Src_ID))=? AND UPPER(TRIM(Run_Ty))=? AND Rpt_Start_Dt_Key=? AND Rpt_End_Dt_Key=?)"""
                 + (f" AND {db.ident(exp_batch)} NOT IN ({marks.replace('%s', '?')})" if kept else ""),
                 [src_val, *period, *kept]).rowcount
             inserted = 0
@@ -373,8 +374,8 @@ class ExportLoader:
         with self.conn.transaction():
             deleted = self.conn.execute_qmark(
                 f"""DELETE FROM {export} WHERE {by_src} AND {db.ident(exp_batch)} IN (
-                      SELECT Btch_ID FROM GOVT_RGLTRY_RequestControl WHERE Project_Cd=? AND Table_Nm=? AND Src_ID=?
-                         AND Run_Ty=? AND Rpt_Start_Dt_Key=? AND Rpt_End_Dt_Key=?)"""
+                      SELECT Btch_ID FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Project_Cd))=? AND UPPER(TRIM(Table_Nm))=?
+                         AND UPPER(TRIM(Src_ID))=? AND UPPER(TRIM(Run_Ty))=? AND Rpt_Start_Dt_Key=? AND Rpt_End_Dt_Key=?)"""
                 + (f" AND {db.ident(exp_batch)} NOT IN ({', '.join('?' for _ in kept)})" if kept else ""),
                 [src_val, *period, *kept]).rowcount
             inserted = 0
@@ -397,7 +398,6 @@ class ExportLoader:
 # rules: Data quality rules of each exported batch (the table's rule group), run after the export; they never block or
 # undo a load or an export.
 
-PENDING_RULES_STATS = ("NOT_RUN", "ERROR")
 CORE_LOADS = ("FILE_LOADED", "LATE_ARRIVAL_LOADED", "CORRECTION_LOADED")
 
 
@@ -415,32 +415,44 @@ class RulesSummary:
 
 
 class RulesRunner:
-    """Runs the rules of every batch whose loaded data has not had them yet, one batch at a time: the rules of the
-    batch's table (rule group = table, variant = run type, unless GOVT_RGLTRY_RuleBinding names others), filtered to
-    the batch. A table with an export table waits for the batch's export."""
+    """Runs the rules of the batches handed on by EXPORT_LOAD, or of the batches named, one batch at a time and again
+    on every run: the rules of the batch's table (rule group = table, variant = run type, unless
+    GOVT_RGLTRY_RuleBinding names others), always filtered to the batch ID and run type. A named batch of a table with
+    an export table waits for the batch's export."""
 
     def __init__(self, conn, clock: Clock, settings: Settings, rule_engine: RuleEngine):
         self.conn, self.clock, self.settings, self.rules = conn, clock, settings, rule_engine
         self.logger = EventLogger(conn, clock)
         self._exports: dict = {}
+        self._scope_values: dict = {}
 
-    def run(self, scope: Optional[Scope] = None) -> RulesSummary:
-        """The batches of a scope (a project, a table group or table, a run type), or of every project."""
+    def run(self, scope: Optional[Scope] = None, batches: Optional[list[str]] = None,
+            handoff: Optional[list[dict]] = None) -> RulesSummary:
+        """`handoff` = [{batch, run_type}] from EXPORT_LOAD (used even when `batches` is given); otherwise `batches`
+        (the trigger form or the Variable), with the scope's run type, else the batch's own. No batch = ConfigError."""
+        scope = scope or Scope()
         s = RulesSummary()
-        where, params = (scope or Scope()).sql("c")
-        rows = self.conn.execute(
-            "SELECT f.Load_ID, f.Req_ID, f.Btch_ID, f.Stg_Rcd_Cnt, c.Project_Cd, c.Table_Nm FROM GOVT_RGLTRY_FileLoad f "
-            "JOIN GOVT_RGLTRY_RequestControl c ON c.Req_ID = f.Req_ID "
-            "WHERE f.Load_Stat = 'FILE_LOADED' AND f.Rules_Stat IN ('NOT_RUN', 'ERROR')" + where + " ORDER BY f.Load_ID",
-            params).fetchall()
+        if handoff is not None:
+            wanted = [(code(h["batch"]), code(h.get("run_type")) or None, "EXPORT_LOAD") for h in handoff]
+            if batches:
+                log.warning("FILE_RULES | batch %s not used: the batches handed on by EXPORT_LOAD are run", ", ".join(batches))
+        elif batches:
+            wanted = [(code(b), scope.run_ty, "the trigger or the Variable") for b in batches]
+        else:
+            raise ConfigError("FILE_RULES needs the batch ID(s) to run: EXPORT_LOAD hands them on; for a manual run "
+                              "give batch in the trigger form or the Variable")
+        wanted = list({w[0]: w for w in wanted}.values())
+        self._scope_values = {"src_id": ",".join(scope.src_ids) if scope.src_ids else None,
+                              "table_grp_cd": scope.table_group}
+        log.info("FILE_RULES | %s batch(es) from %s: %s", len(wanted), wanted[0][2] if wanted else "EXPORT_LOAD",
+                 ", ".join(w[0] for w in wanted) or "none")
         self._exports = {(e.project_cd, e.table_nm): e for e in cfgmod.active_export_configs(self.conn, self.settings)}
-        waiting = self._not_exported([r["load_id"] for r in rows
-                                      if (r["project_cd"], r["table_nm"]) in self._exports])
-        batches: dict[str, list[dict]] = {}
-        for r in rows:
-            batches.setdefault(r["btch_id"], []).append(r)
-        for btch_id, loads in batches.items():
-            if any(r["load_id"] in waiting for r in loads):
+        for btch_id, run_ty, given_by in wanted:
+            loads = self._loads(btch_id, scope, run_ty, s)
+            if not loads:
+                continue
+            exported = [r["load_id"] for r in loads if (code(r["project_cd"]), code(r["table_nm"])) in self._exports]
+            if self._not_exported(exported):
                 log.info("FILE_RULES | %s | waiting for EXPORT_LOAD: the batch was not exported since its load", btch_id)
                 s.waiting_for_export.append(btch_id)
                 continue
@@ -450,13 +462,34 @@ class RulesRunner:
                 s.deferred.append(btch_id)
                 continue
             try:
-                self._run_batch(btch_id, [r["load_id"] for r in loads], s)
+                self._run_batch(btch_id, [r["load_id"] for r in loads], s, run_ty, given_by)
             except Exception as e:  # noqa: BLE001
                 log.exception("rules for batch %s failed", btch_id)
                 s.errors.append(f"{btch_id}: {db.error_text(e)}")
             finally:
                 db.unlock(self.conn, key)
         return s
+
+    def _loads(self, btch_id: str, scope: Scope, run_ty: Optional[str], s: RulesSummary) -> list[dict]:
+        """The loaded files of a batch in the scope; [] (with the reason in the summary) when there are none."""
+        rows = self.conn.execute(
+            "SELECT f.Load_ID, f.Load_Stat, c.Req_ID, c.Btch_ID, c.Project_Cd, c.Table_Nm, c.Src_ID, c.Run_Ty "
+            "FROM GOVT_RGLTRY_RequestControl c LEFT JOIN GOVT_RGLTRY_FileLoad f ON f.Req_ID = c.Req_ID "
+            "WHERE UPPER(TRIM(c.Btch_ID)) = %s ORDER BY f.Load_ID", (btch_id,)).fetchall()
+        if not rows:
+            log.warning("FILE_RULES | %s | not run: no such batch", btch_id)
+            s.errors.append(f"{btch_id}: no such batch")
+            return []
+        rows = [r for r in rows if scope.covers(r["project_cd"], r["table_nm"], run_ty or r["run_ty"], r["src_id"])]
+        if not rows:
+            log.warning("FILE_RULES | %s | not run: the batch is not in %s", btch_id, scope.label())
+            s.errors.append(f"{btch_id}: not in {scope.label()}")
+            return []
+        loaded = [r for r in rows if r["load_id"] is not None and code(r["load_stat"]) == "FILE_LOADED"]
+        if not loaded:
+            log.info("FILE_RULES | %s | skipped: no loaded data", btch_id)
+            s.skipped.append(btch_id)
+        return loaded
 
     def _not_exported(self, load_ids: list[int]) -> set:
         """Loads of tables with an export table whose batch has not been exported since the load (EXPORT_LOAD)."""
@@ -475,30 +508,36 @@ class RulesRunner:
                 [*core_loads, *chunk, *chunk]).fetchall())
         return out
 
-    def _run_batch(self, btch_id: str, load_ids: list[int], s: RulesSummary) -> None:
+    def _run_batch(self, btch_id: str, load_ids: list[int], s: RulesSummary, run_ty: Optional[str] = None,
+                   given_by: str = "") -> None:
         ids, chunk = db.in_list(load_ids)
         loads = self.conn.execute(f"SELECT * FROM GOVT_RGLTRY_FileLoad WHERE Load_ID IN ({ids})", chunk).fetchall()
-        loads = [l for l in loads if l["load_stat"] == "FILE_LOADED" and l["rules_stat"] in PENDING_RULES_STATS]
+        loads = [l for l in loads if code(l["load_stat"]) == "FILE_LOADED"]
         if not loads:
             return
         s.evaluated += 1
         b = get_batch(self.conn, loads[0]["req_id"])
-        ctx = dict(project_cd=b["project_cd"], table_nm=b["table_nm"], run_ty=b["run_ty"], btch_id=btch_id)
+        if run_ty and run_ty != code(b["run_ty"]):
+            log.warning("FILE_RULES | %s | run type %s from %s is used; the batch's own run type is %s", btch_id, run_ty,
+                        given_by, b["run_ty"])
+        log.info("FILE_RULES | %s | run type %s (from %s)", btch_id, run_ty or b["run_ty"], given_by if run_ty else "the batch")
+        run_ty = run_ty or code(b["run_ty"])
+        ctx = dict(project_cd=b["project_cd"], table_nm=b["table_nm"], run_ty=run_ty, btch_id=btch_id)
         if not any(l["stg_rcd_cnt"] for l in loads):
             self._set(loads, "SKIPPED")
             log.info("FILE_RULES | %s | no data rows: rules skipped", btch_id)
             s.skipped.append(btch_id)
             return
-        bindings = cfgmod.rule_bindings(self.conn, b["project_cd"], b["table_nm"], "*", b["run_ty"]) or [
-            cfgmod.RuleBinding(b["project_cd"], b["table_nm"], "*", b["run_ty"], b["table_nm"], b["run_ty"])]
+        bindings = cfgmod.rule_bindings(self.conn, b["project_cd"], b["table_nm"], "*", run_ty) or [
+            cfgmod.RuleBinding(b["project_cd"], b["table_nm"], "*", run_ty, b["table_nm"], run_ty)]
         exp = self._exports.get((b["project_cd"], b["table_nm"]))
         log.info("FILE_RULES | %s | rule group(s) %s", btch_id,
                  ", ".join(f"{x.gre_rule_group}/{x.gre_rule_variant}" for x in bindings))
         outcome = self.rules.run(self.conn, bindings, {
             "scope": "BATCH_LEVEL", "btch_id": btch_id, "project_cd": b["project_cd"], "table_nm": b["table_nm"],
-            "run_ty": b["run_ty"], "rpt_start_dt_key": b["rpt_start_dt_key"], "rpt_end_dt_key": b["rpt_end_dt_key"],
+            "run_ty": run_ty, "rpt_start_dt_key": b["rpt_start_dt_key"], "rpt_end_dt_key": b["rpt_end_dt_key"],
             "req_dt_key": b["req_dt_key"], "exp_schema_nm": exp.exp_schema_nm if exp else None,
-            "exp_table_nm": exp.exp_table_nm if exp else None}, self.settings.file_rules_mode)
+            "exp_table_nm": exp.exp_table_nm if exp else None, **self._scope_values}, self.settings.file_rules_mode)
         with self.conn.transaction():
             if outcome.status == ERROR:
                 self._set(loads, ERROR)
@@ -558,34 +597,92 @@ def _text(value) -> str:
 
 
 def _configured(env_key: str) -> dict:
-    """run_params / text_params / extra_filters of the Variable's gre section."""
+    """run_params / text_params / extra_filters / scope_filters of the Variable (top level and gre section)."""
     return json.loads(os.environ.get(env_key) or "{}")
+
+
+BATCH_TOKENS = ("btch_id", "batch_id")
+RUN_TYPE_TOKENS = ("run_ty", "run_type")
+SCOPE_FILTER_VALUES = {"project": "project_cd", "table_group": "table_grp_cd", "table": "table_nm",
+                       "run_type": "run_ty", "source": "src_id"}
+
+
+def _put(values: dict, key: str, value) -> None:
+    """Set a key, replacing any key of the same name in another case."""
+    for k in [k for k in values if k.lower() == key.lower()]:
+        del values[k]
+    values[key] = value
+
+
+def _scope_filters(run_params: dict) -> dict:
+    """{column: value} of scope_filters ({scope key: column}); a scope key without a value adds no filter."""
+    out = {}
+    for key, column in _configured("GRE_SCOPE_FILTERS").items():
+        name = SCOPE_FILTER_VALUES.get(str(key).strip().lower())
+        if name is None:
+            raise ValueError(f"scope_filters: {key} is not a scope key ({', '.join(SCOPE_FILTER_VALUES)})")
+        value = run_params.get(name)
+        if value in (None, ""):
+            logger.info("FILE_RULES | %s | scope_filters %s: no %s in this run, no filter on %s", run_params.get("btch_id"),
+                        key, key, column)
+            continue
+        if "," in str(value):
+            raise ValueError(f"scope_filters {key}: this run has several ({value}); the rules filter on one value, "
+                             "so give one")
+        out[str(column)] = value
+    return out
 
 
 def run_gre(conn, rule_group: str, rule_variant: str, run_params: dict) -> list:
     """One GRE rule_group for one batch -> [{"rule_ref", "passed"}]; raises on a technical failure.
 
-    run_key = the batch ID (a rerun of the batch refreshes its results); the rules see only the batch's rows
-    (extra_filters: GRE_BATCH_COLUMN = the batch ID); the framework's values are text_params ({btch_id}, {run_ty} ...
-    in a rule; run_type / batch_schedule for gre_exceptions); run_params are only the Variable's own (they also
-    filter the record count by column).
+    run_key = the batch ID (a rerun of the batch refreshes its results). The batch ID and run type always win: they
+    are the extra_filters GRE_BATCH_COLUMN / GRE_RUN_TYPE_COLUMN and the {btch_id} {batch_id} {run_ty} {run_type}
+    values in a rule (any case; a missing one is NULL), over the same keys in the Variable. The rest comes from the
+    Variable: extra_filters, scope_filters, run_params (they also filter the record count by column) and text_params.
     """
     meta_db = os.environ.get("GRE_META_DB")
     if not meta_db:
         raise RuntimeError("GRE_META_DB is not set")
-    btch_id = run_params["btch_id"]
+    run_rules = _run_rules()
+    null = getattr(sys.modules.get("rules_engine.db_ops"), "SQL_NULL", None)
+    btch_id, run_ty = run_params.get("btch_id"), run_params.get("run_ty")
+    fixed = {**{k: btch_id for k in BATCH_TOKENS}, **{k: run_ty for k in RUN_TYPE_TOKENS}}
+    configured_run, configured_text = _configured("GRE_RUN_PARAMS"), _configured("GRE_TEXT_PARAMS")
+    columns = {(os.environ.get("GRE_BATCH_COLUMN") or "Btch_ID").lower(), (os.environ.get("GRE_RUN_TYPE_COLUMN") or "Run_Ty").lower()}
+    replaced = sorted([*(k for k in (*configured_run, *configured_text) if k.lower() in fixed),
+                       *(k for k in _configured("GRE_EXTRA_FILTERS") if k.lower() in columns)])
+    if replaced:
+        logger.warning("FILE_RULES | %s | %s in the Variable replaced by the batch's own value", btch_id, ", ".join(replaced))
     variant = None if rule_variant in (None, "", "*") else rule_variant
-    text_params = {**{k: _text(v) for k, v in run_params.items() if v is not None}, "run_type": run_params.get("run_ty"),
-                   "batch_schedule": btch_id, **_configured("GRE_TEXT_PARAMS")}
-    extra_filters = {**_configured("GRE_EXTRA_FILTERS"), (os.environ.get("GRE_BATCH_COLUMN") or "Btch_ID"): btch_id}
+    text_params = {k: _text(v) for k, v in run_params.items() if v is not None and k.lower() not in fixed}
+    text_params["batch_schedule"] = btch_id
+    for k, v in configured_text.items():
+        if k.lower() not in fixed:
+            _put(text_params, k, v)
+    for k, v in fixed.items():
+        _put(text_params, k, null if v in (None, "") else _text(v))
+    run_only = {k: v for k, v in configured_run.items() if k.lower() not in fixed}
+    sources = {}
+    extra_filters = {}
+    for k, v in _configured("GRE_EXTRA_FILTERS").items():
+        _put(extra_filters, k, v)
+        sources[k.lower()] = "Variable"
+    for k, v in _scope_filters(run_params).items():
+        _put(extra_filters, k, v)
+        sources[k.lower()] = "scope"
+    for column, value, what in ((os.environ.get("GRE_BATCH_COLUMN") or "Btch_ID", btch_id, "batch"),
+                                (os.environ.get("GRE_RUN_TYPE_COLUMN") or "Run_Ty", run_ty, "run type")):
+        _put(extra_filters, column, null if value in (None, "") else value)
+        sources[column.lower()] = what
     kwargs = dict(project_name=os.environ.get("GRE_PROJECT_NAME") or run_params.get("project_cd") or None,
                   process_name=os.environ.get("GRE_PROCESS_NAME") or run_params.get("project_cd") or None,
-                  rule_group=rule_group, rule_variant=variant, run_key=btch_id, run_params=_configured("GRE_RUN_PARAMS"),
+                  rule_group=rule_group, rule_variant=variant, run_key=btch_id, run_params=run_only,
                   extra_filters=extra_filters, text_params=text_params,
                   log_level=os.environ.get("GRE_LOG_LEVEL") or "ERROR")
-    run_rules = _run_rules()
-    logger.info("FILE_RULES | %s | GRE rule_group=%s rule_variant=%s run_key=%s extra_filters=%s", btch_id,
-                rule_group, variant, btch_id, extra_filters)
+    logger.info("FILE_RULES | %s | GRE rule_group=%s rule_variant=%s run_key=%s | extra_filters: %s", btch_id,
+                rule_group, variant, btch_id, ", ".join(f"{k}={'NULL' if v in (None, null) else v} ({sources[k.lower()]})"
+                                                       for k, v in extra_filters.items()))
     outcome, exit_code = run_rules(**kwargs)
     summary = (outcome or {}).get("rule_groups", {}).get(rule_group)
     if summary is None:

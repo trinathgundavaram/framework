@@ -329,7 +329,7 @@ def columns(conn: Connection, schema: str, table: str) -> list[Column]:
     """Columns of a table in definition order (lower-case names); auto = identity, text = character column,
     cast = the column's type (with its FORMAT) that a text value is converted to."""
     rows = conn.execute(
-        """SELECT * FROM DBC.ColumnsV WHERE UPPER(DatabaseName) = UPPER(%s) AND UPPER(TableName) = UPPER(%s)
+        """SELECT * FROM DBC.ColumnsV WHERE UPPER(TRIM(DatabaseName)) = UPPER(%s) AND UPPER(TRIM(TableName)) = UPPER(%s)
             ORDER BY ColumnId""", (schema, table)).fetchall()
     out = []
     for r in rows:

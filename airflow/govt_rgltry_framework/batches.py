@@ -39,9 +39,9 @@ class CreateResult:
 
 def find_batch(conn, project_cd, table_nm, src_id, run_ty, rpt_start: date, rpt_end: date, req_dt: date) -> Optional[dict]:
     return conn.execute(
-        """SELECT * FROM GOVT_RGLTRY_RequestControl WHERE Project_Cd=%s AND Table_Nm=%s AND Src_ID=%s AND Run_Ty=%s
-              AND Rpt_Start_Dt_Key=%s AND Rpt_End_Dt_Key=%s AND Req_Dt_Key=%s""",
-        (project_cd, table_nm, src_id, run_ty, rpt_start, rpt_end, req_dt)).fetchone()
+        """SELECT * FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Project_Cd))=%s AND UPPER(TRIM(Table_Nm))=%s AND UPPER(TRIM(Src_ID))=%s
+              AND UPPER(TRIM(Run_Ty))=%s AND Rpt_Start_Dt_Key=%s AND Rpt_End_Dt_Key=%s AND Req_Dt_Key=%s""",
+        (code(project_cd), code(table_nm), code(src_id), code(run_ty), rpt_start, rpt_end, req_dt)).fetchone()
 
 
 def scheduled(rt: Optional[RunType], x: XwalkRow) -> bool:
@@ -57,8 +57,8 @@ def scheduled(rt: Optional[RunType], x: XwalkRow) -> bool:
 def open_batch_of_other(conn, x: XwalkRow, rpt_start: date, rpt_end: date, intake_id: int) -> Optional[dict]:
     """An open batch for these report dates that this intake request did not create itself."""
     return conn.execute(
-        """SELECT c.* FROM GOVT_RGLTRY_RequestControl c WHERE c.Project_Cd=%s AND c.Table_Nm=%s AND c.Src_ID=%s
-              AND c.Run_Ty=%s AND c.Rpt_Start_Dt_Key=%s AND c.Rpt_End_Dt_Key=%s AND c.Batch_Close_Ind = 0
+        """SELECT c.* FROM GOVT_RGLTRY_RequestControl c WHERE UPPER(TRIM(c.Project_Cd))=%s AND UPPER(TRIM(c.Table_Nm))=%s
+              AND UPPER(TRIM(c.Src_ID))=%s AND UPPER(TRIM(c.Run_Ty))=%s AND c.Rpt_Start_Dt_Key=%s AND c.Rpt_End_Dt_Key=%s AND c.Batch_Close_Ind = 0
               AND NOT EXISTS (SELECT 1 FROM GOVT_RGLTRY_RequestFileDetail d WHERE d.Req_ID = c.Req_ID
                                 AND d.Event_Ty = 'BATCH_CREATED' AND d.Intake_ID = %s)
             ORDER BY c.Req_ID DESC""",
@@ -111,8 +111,8 @@ def _create_batch(conn, clock, logger, x: XwalkRow, rpt_start, rpt_end, req_dt, 
            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s)""",
         (x.project_cd, x.table_nm, x.src_id, x.run_ty, rpt_start, rpt_end, req_dt, btch, x.rpt_version,
          REQUEST_CREATED, now, now))
-    req_id = conn.execute("SELECT Req_ID FROM GOVT_RGLTRY_RequestControl WHERE Btch_ID=%s AND Src_ID=%s",
-                          (btch, x.src_id)).fetchone()["req_id"]
+    req_id = conn.execute("SELECT Req_ID FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Btch_ID))=%s AND UPPER(TRIM(Src_ID))=%s",
+                          (code(btch), code(x.src_id))).fetchone()["req_id"]
     logger.batch_event("BATCH_CREATED", req_id=req_id, btch_id=btch, intake_id=intake_id,
                        detail=f"run_date={req_dt} period={rpt_start}..{rpt_end}")
     return CreateResult(req_id, True)
@@ -124,7 +124,7 @@ def table_batch_id(conn, x: XwalkRow, rpt_start: date, rpt_end: date, req_dt: da
     table's sequence lock."""
     same = conn.execute(
         """SELECT DISTINCT Btch_ID, Rpt_Start_Dt_Key, Rpt_End_Dt_Key FROM GOVT_RGLTRY_RequestControl
-            WHERE Project_Cd=%s AND Table_Nm=%s AND Run_Ty=%s AND Req_Dt_Key=%s""",
+            WHERE UPPER(TRIM(Project_Cd))=%s AND UPPER(TRIM(Table_Nm))=%s AND UPPER(TRIM(Run_Ty))=%s AND Req_Dt_Key=%s""",
         (x.project_cd, x.table_nm, x.run_ty, req_dt)).fetchall()
     for r in same:
         if (db.as_date(r["rpt_start_dt_key"]), db.as_date(r["rpt_end_dt_key"])) == (rpt_start, rpt_end):
@@ -505,7 +505,8 @@ def _made_since(conn, x: XwalkRow, dates: tuple, scheduled: date, run_date: date
     every scheduled date gets its own batch, also when its report dates are the previous date's (e.g. DAILY with
     fixed report dates)."""
     return conn.execute(
-        """SELECT 1 AS ok FROM GOVT_RGLTRY_RequestControl WHERE Project_Cd=%s AND Table_Nm=%s AND Src_ID=%s AND Run_Ty=%s
+        """SELECT 1 AS ok FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Project_Cd))=%s AND UPPER(TRIM(Table_Nm))=%s
+              AND UPPER(TRIM(Src_ID))=%s AND UPPER(TRIM(Run_Ty))=%s
               AND Rpt_Start_Dt_Key=%s AND Rpt_End_Dt_Key=%s AND Req_Dt_Key BETWEEN %s AND %s""",
         (x.project_cd, x.table_nm, x.src_id, x.run_ty, dates[0], dates[1], db.as_date(scheduled), run_date)).fetchone() is not None
 
@@ -513,8 +514,8 @@ def _made_since(conn, x: XwalkRow, dates: tuple, scheduled: date, run_date: date
 def _already_created(conn, x: XwalkRow, dates: tuple, run_date: date, period_on) -> bool:
     """Whether this stretch of consecutive due days (same report dates) already has its batch."""
     made = [db.as_date(r["req_dt_key"]) for r in conn.execute(
-        """SELECT Req_Dt_Key FROM GOVT_RGLTRY_RequestControl WHERE Project_Cd=%s AND Table_Nm=%s AND Src_ID=%s
-              AND Run_Ty=%s AND Rpt_Start_Dt_Key=%s AND Rpt_End_Dt_Key=%s AND Req_Dt_Key <= %s""",
+        """SELECT Req_Dt_Key FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Project_Cd))=%s AND UPPER(TRIM(Table_Nm))=%s
+              AND UPPER(TRIM(Src_ID))=%s AND UPPER(TRIM(Run_Ty))=%s AND Rpt_Start_Dt_Key=%s AND Rpt_End_Dt_Key=%s AND Req_Dt_Key <= %s""",
         (x.project_cd, x.table_nm, x.src_id, x.run_ty, dates[0], dates[1], run_date)).fetchall()]
     if not made:
         return False
@@ -558,11 +559,11 @@ class IntakeProcessor:
                 params.append(code(val))
         if tables is not None:
             marks, names = db.in_list(tables or ("",))
-            where.append(f"UPPER(Table_Nm) IN ({marks})")
+            where.append(f"UPPER(TRIM(Table_Nm)) IN ({marks})")
             params.extend(names)
         if sources is not None:
             marks, names = db.in_list(sources)
-            where.append(f"UPPER(Src_ID) IN ({marks})")
+            where.append(f"UPPER(TRIM(Src_ID)) IN ({marks})")
             params.extend(names)
         due = self.conn.execute(f"SELECT Intake_ID FROM GOVT_RGLTRY_RequestInTake WHERE {' AND '.join(where)} "
                                 "ORDER BY Load_Dtts, Intake_ID", params).fetchall()
@@ -649,11 +650,11 @@ def intake_problem(conn, it: dict, run_types: dict, settings=None) -> Optional[s
         return "Rpt_Version is required (the report version of the batch)"
     if db.as_date(it["rpt_end_dt_key"]) < db.as_date(it["rpt_start_dt_key"]):
         return "Rpt_End_Dt_Key is before Rpt_Start_Dt_Key"
-    project = conn.execute("SELECT Active_Ind FROM GOVT_RGLTRY_Project WHERE UPPER(Project_Cd) = %s",
+    project = conn.execute("SELECT Active_Ind FROM GOVT_RGLTRY_Project WHERE UPPER(TRIM(Project_Cd)) = %s",
                            (code(it["project_cd"]),)).fetchone()
     if project is None or project["active_ind"] != 1:
         return f"project {it['project_cd']} is unknown or inactive"
-    source = conn.execute("SELECT Active_Ind FROM GOVT_RGLTRY_SourceSystem WHERE UPPER(Src_ID) = %s",
+    source = conn.execute("SELECT Active_Ind FROM GOVT_RGLTRY_SourceSystem WHERE UPPER(TRIM(Src_ID)) = %s",
                           (code(it["src_id"]),)).fetchone()
     if source is None or source["active_ind"] != 1:
         return f"source {it['src_id']} is unknown or inactive"
@@ -806,7 +807,7 @@ class DecisionProcessor:
         rows = self.conn.execute(
             f"""SELECT o.Ovrd_ID, c.Req_ID, c.Btch_ID FROM GOVT_RGLTRY_BatchOverride o
                  JOIN GOVT_RGLTRY_RequestControl c ON c.Req_ID = o.Req_ID
-                WHERE UPPER(o.Override_Ty) = 'REUSE' AND UPPER(o.Apprvl_Stat) = 'APPROVED' AND o.Valid_Thru_Dt_Key >= %s
+                WHERE UPPER(TRIM(o.Override_Ty)) = 'REUSE' AND UPPER(TRIM(o.Apprvl_Stat)) = 'APPROVED' AND o.Valid_Thru_Dt_Key >= %s
                   AND c.Batch_Close_Ind = 0 AND (c.Resolution_Ty IS NULL OR c.Resolution_Ty <> 'CARRY_FORWARD'){where}
                 ORDER BY o.Ovrd_ID""", params).fetchall()
         run_types = cfgmod.run_types(self.conn) if rows else {}
@@ -869,7 +870,7 @@ class DecisionProcessor:
         rows = self.conn.execute(
             f"""SELECT o.Ovrd_ID, o.Reviewed_By, o.LoadUser_ID, c.Req_ID, c.Btch_ID FROM GOVT_RGLTRY_BatchOverride o
                  JOIN GOVT_RGLTRY_RequestControl c ON c.Req_ID = o.Req_ID
-                WHERE UPPER(o.Override_Ty) = 'REOPEN' AND UPPER(o.Apprvl_Stat) = 'APPROVED' AND o.Valid_Thru_Dt_Key >= %s
+                WHERE UPPER(TRIM(o.Override_Ty)) = 'REOPEN' AND UPPER(TRIM(o.Apprvl_Stat)) = 'APPROVED' AND o.Valid_Thru_Dt_Key >= %s
                   AND c.Batch_Close_Ind = 1 AND NOT EXISTS (SELECT 1 FROM GOVT_RGLTRY_RequestFileDetail d
                         WHERE d.Ovrd_ID = o.Ovrd_ID AND d.Event_Ty = 'BATCH_REOPENED'){where}
                 ORDER BY o.Ovrd_ID""", [today, *params]).fetchall()
@@ -910,7 +911,7 @@ class DecisionProcessor:
         rows = self.conn.execute(
             f"""SELECT c.Req_ID, c.Btch_ID, o.Ovrd_ID FROM GOVT_RGLTRY_RequestControl c
                  LEFT JOIN GOVT_RGLTRY_BatchOverride o
-                        ON o.Req_ID = c.Req_ID AND UPPER(o.Override_Ty) = 'REUSE' AND UPPER(o.Apprvl_Stat) = 'APPROVED'
+                        ON o.Req_ID = c.Req_ID AND UPPER(TRIM(o.Override_Ty)) = 'REUSE' AND UPPER(TRIM(o.Apprvl_Stat)) = 'APPROVED'
                 WHERE c.Resolution_Ty = 'CARRY_FORWARD' AND c.Batch_Close_Ind = 0
                   AND (o.Ovrd_ID IS NULL OR o.Valid_Thru_Dt_Key < %s) AND NOT {REOPENED_AWAITING_DATA}{where}
                 ORDER BY c.Req_ID""", params).fetchall()
@@ -932,8 +933,8 @@ class DecisionProcessor:
                 or b["req_stat"] not in OPEN_STATUSES):
             return
         still_valid = self.conn.execute(
-            """SELECT 1 AS ok FROM GOVT_RGLTRY_BatchOverride WHERE Req_ID=%s AND UPPER(Override_Ty)='REUSE'
-                  AND UPPER(Apprvl_Stat)='APPROVED' AND Valid_Thru_Dt_Key >= %s""", (b["req_id"], today)).fetchone()
+            """SELECT 1 AS ok FROM GOVT_RGLTRY_BatchOverride WHERE Req_ID=%s AND UPPER(TRIM(Override_Ty))='REUSE'
+                  AND UPPER(TRIM(Apprvl_Stat))='APPROVED' AND Valid_Thru_Dt_Key >= %s""", (b["req_id"], today)).fetchone()
         if still_valid:
             return
         to_stat = REQUEST_CREATED if b["req_stat"] == SOURCE_DATA_CARRY_FORWARD else b["req_stat"]
@@ -954,14 +955,14 @@ class DecisionProcessor:
         q = partial(db.fetch_all, self.conn)
         today = self.clock.today(self.settings.business_tz)
         own, mine = ("", ()) if not project_cd else (
-            " AND Req_ID IN (SELECT Req_ID FROM GOVT_RGLTRY_RequestControl WHERE Project_Cd = %s)", (code(project_cd),))
+            " AND Req_ID IN (SELECT Req_ID FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Project_Cd)) = %s)", (code(project_cd),))
         return {
             "pending_reviews": q(f"""SELECT Ovrd_ID, Override_Ty, Req_ID, Btch_ID, Load_Dtts
-                                     FROM GOVT_RGLTRY_BatchOverride WHERE UPPER(Apprvl_Stat)='PENDING_REVIEW'{own}
+                                     FROM GOVT_RGLTRY_BatchOverride WHERE UPPER(TRIM(Apprvl_Stat))='PENDING_REVIEW'{own}
                                      ORDER BY Ovrd_ID""", *mine),
             "overrides_expiring_soon": q(
                 f"""SELECT Ovrd_ID, Override_Ty, Btch_ID, Valid_Thru_Dt_Key FROM GOVT_RGLTRY_BatchOverride
-                    WHERE UPPER(Apprvl_Stat)='APPROVED' AND Valid_Thru_Dt_Key BETWEEN %s AND %s{own}
+                    WHERE UPPER(TRIM(Apprvl_Stat))='APPROVED' AND Valid_Thru_Dt_Key BETWEEN %s AND %s{own}
                     ORDER BY Valid_Thru_Dt_Key""", today, today + timedelta(days=7), *mine),
         }
 
@@ -980,20 +981,21 @@ class DecisionProcessor:
     def _reuse_source(self, o: dict, b: dict) -> Optional[dict]:
         """The batch whose data is reused: the latest earlier closed batch with data (or the one named)."""
         where = ""
-        params = [b["project_cd"], b["table_nm"], b["src_id"], b["run_ty"], b["req_id"],
+        params = [*map(code, (b["project_cd"], b["table_nm"], b["src_id"], b["run_ty"])), b["req_id"],
                   b["rpt_start_dt_key"], b["rpt_start_dt_key"], b["req_dt_key"]]
         if o["reuse_btch_id"]:
-            where, params = " AND Btch_ID = %s", params + [code(o["reuse_btch_id"])]
+            where, params = " AND UPPER(TRIM(Btch_ID)) = %s", params + [code(o["reuse_btch_id"])]
         rows = self.conn.execute(
             f"""SELECT * FROM GOVT_RGLTRY_RequestControl
-                WHERE Project_Cd=%s AND Table_Nm=%s AND Src_ID=%s AND Run_Ty=%s AND Req_ID <> %s
+                WHERE UPPER(TRIM(Project_Cd))=%s AND UPPER(TRIM(Table_Nm))=%s AND UPPER(TRIM(Src_ID))=%s AND UPPER(TRIM(Run_Ty))=%s
+                  AND Req_ID <> %s
                   AND Batch_Close_Ind = 1 AND Resolution_Ty IN ('NEW_FILE','CARRY_FORWARD')
                   AND (Rpt_Start_Dt_Key < %s OR (Rpt_Start_Dt_Key = %s AND Req_Dt_Key <= %s)){where}
                 ORDER BY Rpt_Start_Dt_Key DESC, Req_Dt_Key DESC, Req_ID DESC""", params).fetchall()
         row = rows[0] if rows else None
         if row and row["resolution_ty"] == "CARRY_FORWARD":
-            row = self.conn.execute("SELECT * FROM GOVT_RGLTRY_RequestControl WHERE Btch_ID=%s AND Src_ID=%s",
-                                    (row["reuse_btch_id"], row["src_id"])).fetchone()
+            row = self.conn.execute("SELECT * FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Btch_ID))=%s AND UPPER(TRIM(Src_ID))=%s",
+                                    (code(row["reuse_btch_id"]), code(row["src_id"]))).fetchone()
         return row if row and current_load(self.conn, row["req_id"]) else None
 
 
@@ -1090,11 +1092,11 @@ class BatchCloser:
         return self.clock.today(self.settings.business_tz)
 
     def _batches(self, btch_id: str, src_id: Optional[str] = None) -> list[dict]:
-        where, params = ("c.Btch_ID = %s", [code(btch_id)]) if src_id is None else \
-            ("c.Btch_ID = %s AND c.Src_ID = %s", [code(btch_id), code(src_id)])
+        where, params = ("UPPER(TRIM(c.Btch_ID)) = %s", [code(btch_id)]) if src_id is None else \
+            ("UPPER(TRIM(c.Btch_ID)) = %s AND UPPER(TRIM(c.Src_ID)) = %s", [code(btch_id), code(src_id)])
         rows = self.conn.execute(
             f"""SELECT c.*, r.SLA_Days FROM GOVT_RGLTRY_RequestControl c
-                 LEFT JOIN GOVT_RGLTRY_RunType r ON UPPER(r.Run_Ty) = c.Run_Ty WHERE {where} ORDER BY c.Req_ID""",
+                 LEFT JOIN GOVT_RGLTRY_RunType r ON UPPER(TRIM(r.Run_Ty)) = c.Run_Ty WHERE {where} ORDER BY c.Req_ID""",
             params).fetchall()
         for b in rows:
             b["hold_dt"] = earliest_close_date(db.as_date(b["req_dt_key"]), 1 if b["sla_days"] is None else b["sla_days"])
@@ -1129,9 +1131,9 @@ class BatchCloser:
                           WHERE d.Req_ID = c.Req_ID AND d.Event_Ty = '{RELEASED}')"""
         early = f"OR (c.Resolution_Ty IS NOT NULL AND {is_released})" if sweep else ""
         return self.conn.execute(
-            f"""SELECT c.* FROM GOVT_RGLTRY_RequestControl c JOIN GOVT_RGLTRY_RunType r ON UPPER(r.Run_Ty) = c.Run_Ty
+            f"""SELECT c.* FROM GOVT_RGLTRY_RequestControl c JOIN GOVT_RGLTRY_RunType r ON UPPER(TRIM(r.Run_Ty)) = c.Run_Ty
                  WHERE c.Batch_Close_Ind = 0 AND (c.Req_Dt_Key + (r.SLA_Days - 1) <= %s {early})
-                   AND NOT (UPPER(r.Run_Category_Cd) <> '{SCHEDULED}' AND COALESCE(c.Resolution_Ty, 'NO_DATA') <> 'NO_DATA'
+                   AND NOT (UPPER(TRIM(r.Run_Category_Cd)) <> '{SCHEDULED}' AND COALESCE(c.Resolution_Ty, 'NO_DATA') <> 'NO_DATA'
                             AND NOT {is_released}){where} ORDER BY c.Req_ID""",
             [last_hold or self._today(), *params]).fetchall()
 

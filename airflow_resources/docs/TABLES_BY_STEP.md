@@ -26,7 +26,7 @@ This page lists, for each step (DAG), the tables it reads and writes, what each 
 | 4 | SOURCE_LOAD | Pulls internal sources with a query into staging and core |
 | 5 | OVERRIDE_DECISIONS | Applies approved carry-forwards and reopens |
 | 6 | EXPORT_LOAD | Copies batch data from core into the export table |
-| 7 | FILE_RULES | Runs the data quality rules (GRE) on each exported batch |
+| 7 | FILE_RULES | Runs the data quality rules (GRE) on the batches EXPORT_LOAD hands on (or the batches named) |
 | 8 | BATCH_CLOSE | Closes batches whose close date has come |
 | 9 | NOTIFY | Emails the open alerts |
 
@@ -543,12 +543,12 @@ When is a batch exported:
 
 ## 7. FILE_RULES
 
-Runs the GRE data quality rules on each batch whose loaded data has not had its rules yet. Started by EXPORT_LOAD. Rules never change the batch status, the export or the close.
+Runs the GRE data quality rules on the batches EXPORT_LOAD hands on: the batch IDs and run types it exported in that run. Started by hand or by a schedule, it runs the batches named in `batch` (trigger form, else Variable; several comma separated). Without a batch the run fails. Rules never change the batch status, the export or the close.
 
 | Table | Read / Write | Used for |
 |---|---|---|
-| `GOVT_RGLTRY_FileLoad` | Read / Write | Loads with `Load_Stat = FILE_LOADED` and `Rules_Stat = NOT_RUN` or `ERROR`. Writes `Rules_Stat` |
-| `GOVT_RGLTRY_RequestControl` | Read | Batch details passed to the rules |
+| `GOVT_RGLTRY_FileLoad` | Read / Write | The batch's loads with `Load_Stat = FILE_LOADED` (any `Rules_Stat`). Writes `Rules_Stat` |
+| `GOVT_RGLTRY_RequestControl` | Read | The handed-on or named batch, and its details passed to the rules |
 | `GOVT_RGLTRY_RuleBinding` | Read | Which GRE rule groups to run |
 | `GOVT_RGLTRY_ExportConfig` | Read | A table with an export waits for the batch's export |
 | `GOVT_RGLTRY_RequestFileDetail` | Read / Write | Export time of the batch. Writes `FILE_RULES_PASSED` / `FILE_RULES_FAILED` |
@@ -574,18 +574,30 @@ What is passed to GRE for each batch:
 
 | Item | Value |
 |---|---|
-| `run_key` | The batch ID. A rerun replaces the batch's results |
-| `extra_filters` | `Btch_ID = <batch>`. Only the batch's rows are checked |
-| `text_params` | `btch_id`, `run_ty`, `table_nm`, `project_cd`, report dates, for `{name}` in a rule |
+| `run_key` | The batch ID. A rerun marks the batch's earlier results as not current |
+| `extra_filters` | Always `Btch_ID = <batch>` and `Run_Ty = <run type>`, plus the Variable's `extra_filters` and `scope_filters`. Only the batch's rows are checked |
+| Values in a rule | `{btch_id}`, `{batch_id}`, `{run_ty}`, `{run_type}` in any case are the batch's values; a missing one becomes `NULL`. Also `table_nm`, `project_cd`, report dates and the Variable's `text_params` |
+
+**Filters, like the GRE DAG.** Set them at the top of the FILE_RULES Variable, in a `runs` entry or in a trigger. Keys are not case sensitive. They are merged key by key: Variable, then `runs` entry, then trigger. The older place under `gre` still works; the top level wins on the same key.
+
+| Key | Example | What it does |
+|---|---|---|
+| `extra_filters` | `{"Plan_Cd": "H1234"}` | `Plan_Cd = 'H1234'` on every rule |
+| `scope_filters` | `{"source": "Src_ID"}` | The run's `source` becomes `Src_ID = '<source>'`. Also `project`, `table_group`, `table`, `run_type`. Only one value per key |
+| `run_params` | `{"year": "2026"}` | `{year}` in a rule; also filters the record count by that column |
+| `text_params` | `{"lob": "MA"}` | `{lob}` in a rule only |
+
+The batch ID and run type always win over the same keys in these settings. The task log shows every filter and where it came from, for example `Plan_Cd=H1234 (Variable), Src_ID=51 (scope), Btch_ID=<batch> (batch), Run_Ty=MNT (run type)`.
+
 
 | Result | `Rules_Stat` | Event |
 |---|---|---|
 | All rules passed | `PASSED` (`PASSED_WITH_WARNINGS` in ANNOTATE mode) | `FILE_RULES_PASSED` |
 | A rule failed | `FAILED` | `FILE_RULES_FAILED`, `RULES_VALIDATION_FAILED` (emailed) |
 | No active rules, or no data rows | `SKIPPED` | – |
-| GRE could not run | `ERROR`, tried again next run | `RULES_ENGINE_TECHNICAL_FAILURE` (emailed) |
+| GRE could not run | `ERROR`, runs again the next time the batch is handed on or named | `RULES_ENGINE_TECHNICAL_FAILURE` (emailed) |
 
-To run the rules again for a batch, set its loads' `Rules_Stat` back to `NOT_RUN` and trigger FILE_RULES with the batch's table, run type and source.
+To run the rules again for a batch, trigger FILE_RULES with `{"batch": "<Btch_ID>"}`.
 
 ---
 

@@ -186,7 +186,7 @@ class RuleBinding:
 
 
 def run_type(conn: Connection, run_ty: str) -> Optional[RunType]:
-    r = conn.execute("SELECT * FROM GOVT_RGLTRY_RunType WHERE UPPER(Run_Ty) = %s", (code(run_ty),)).fetchone()
+    r = conn.execute("SELECT * FROM GOVT_RGLTRY_RunType WHERE UPPER(TRIM(Run_Ty)) = %s", (code(run_ty),)).fetchone()
     return RunType.from_row(r) if r else None
 
 
@@ -209,7 +209,7 @@ def xwalk_rows(conn: Connection, *, project_cd: Optional[str] = None, table_nm: 
     where, params = ["Active_Ind = 1"], []
     for col, val in (("Project_Cd", project_cd), ("Table_Nm", table_nm), ("Src_ID", src_id)):
         if val is not None:
-            where.append(f"UPPER({col}) = %s")
+            where.append(f"UPPER(TRIM({col})) = %s")
             params.append(code(val))
     rows = []
     for r in conn.execute(f"SELECT * FROM GOVT_RGLTRY_DataSetSourceXwalk WHERE {' AND '.join(where)}", params).fetchall():
@@ -269,7 +269,7 @@ def calendar_rows(conn: Connection, project_cd: str, req_dt: date) -> list[Calen
     """The active calendar rows of a project for a request date; none when GOVT_RGLTRY_BatchCalendar does not exist."""
     if not db.table_exists(conn, conn.schema, "GOVT_RGLTRY_BatchCalendar"):
         return []
-    rows = conn.execute("SELECT * FROM GOVT_RGLTRY_BatchCalendar WHERE UPPER(Project_Cd) = %s AND Req_Dt_Key = %s "
+    rows = conn.execute("SELECT * FROM GOVT_RGLTRY_BatchCalendar WHERE UPPER(TRIM(Project_Cd)) = %s AND Req_Dt_Key = %s "
                         "AND Active_Ind = 1 ORDER BY Run_Ty, Table_Nm", (code(project_cd), req_dt)).fetchall()
     return [CalendarRow.from_row(r) for r in rows]
 
@@ -429,9 +429,9 @@ def active_file_configs(conn: Connection, settings=None) -> list[FileConfig]:
 def file_config(conn, project_cd: str, table_nm: str, src_id: Optional[str] = None,
                 settings=None) -> Optional[FileConfig]:
     """Active file config of a source; with src_id=None any source of the table (all share the core table)."""
-    where, params = "UPPER(Project_Cd)=%s AND UPPER(Table_Nm)=%s AND Active_Ind = 1", [code(project_cd), code(table_nm)]
+    where, params = "UPPER(TRIM(Project_Cd))=%s AND UPPER(TRIM(Table_Nm))=%s AND Active_Ind = 1", [code(project_cd), code(table_nm)]
     if src_id is not None:
-        where, params = where + " AND UPPER(Src_ID)=%s", params + [code(src_id)]
+        where, params = where + " AND UPPER(TRIM(Src_ID))=%s", params + [code(src_id)]
     rows = conn.execute(f"SELECT * FROM GOVT_RGLTRY_SourceFileConfig WHERE {where} ORDER BY Cfg_ID", params).fetchall()
     return FileConfig.from_row(rows[0], settings) if rows else None
 
@@ -452,8 +452,8 @@ def rule_bindings(conn, project_cd: str, table_nm: str, src_id: str, run_ty: str
     """Every active binding that applies to a file (additive)."""
     rows = conn.execute(
         """SELECT * FROM GOVT_RGLTRY_RuleBinding
-            WHERE UPPER(Project_Cd) = %(p)s AND UPPER(Table_Nm) IN (%(t)s, '*') AND UPPER(Src_ID) IN (%(s)s, '*')
-              AND UPPER(Run_Ty) IN (%(r)s, '*') AND Active_Ind = 1""",
+            WHERE UPPER(TRIM(Project_Cd)) = %(p)s AND UPPER(TRIM(Table_Nm)) IN (%(t)s, '*') AND UPPER(TRIM(Src_ID)) IN (%(s)s, '*')
+              AND UPPER(TRIM(Run_Ty)) IN (%(r)s, '*') AND Active_Ind = 1""",
         {"p": code(project_cd), "t": code(table_nm), "s": code(src_id), "r": code(run_ty)}).fetchall()
     rows.sort(key=lambda r: (r["gre_rule_group"], r["gre_rule_variant"],
                              (r["table_nm"] == "*") + (r["src_id"] == "*") + (r["run_ty"] == "*")))
@@ -849,11 +849,11 @@ def validate_all(conn: Connection, settings=None, run_date: Optional[date] = Non
             add("FILE_CONFIG_DUPLICATE", f"file configs {seen_cfg[key]} and {c.cfg_id} are both active for "
                                          f"{c.project_cd}/{c.table_nm}/{c.src_id}")
         seen_cfg.setdefault(key, c.cfg_id)
-    for r in conn.execute("""SELECT Req_ID, UPPER(Override_Ty) AS override_ty, count(*) AS n FROM GOVT_RGLTRY_BatchOverride
-                              WHERE UPPER(Apprvl_Stat) IN ('PENDING_REVIEW','APPROVED')
-                                AND NOT (UPPER(Override_Ty) = 'REOPEN' AND EXISTS (SELECT 1 FROM GOVT_RGLTRY_RequestFileDetail d
+    for r in conn.execute("""SELECT Req_ID, UPPER(TRIM(Override_Ty)) AS override_ty, count(*) AS n FROM GOVT_RGLTRY_BatchOverride
+                              WHERE UPPER(TRIM(Apprvl_Stat)) IN ('PENDING_REVIEW','APPROVED')
+                                AND NOT (UPPER(TRIM(Override_Ty)) = 'REOPEN' AND EXISTS (SELECT 1 FROM GOVT_RGLTRY_RequestFileDetail d
                                          WHERE d.Ovrd_ID = GOVT_RGLTRY_BatchOverride.Ovrd_ID AND d.Event_Ty = 'BATCH_REOPENED'))
-                              GROUP BY Req_ID, UPPER(Override_Ty) HAVING count(*) > 1""").fetchall():
+                              GROUP BY Req_ID, UPPER(TRIM(Override_Ty)) HAVING count(*) > 1""").fetchall():
         add("OVERRIDE_DUPLICATE", f"batch {r['req_id']} has {r['n']} open {r['override_ty']} overrides")
     cfg_sources = {(c.project_cd, c.table_nm, c.src_id) for c in cfgs}
     queries = active_query_configs(conn, settings)
@@ -1094,19 +1094,19 @@ class Scope:
         a = f"{alias}." if alias else ""
         parts, params = [], []
         if self.project_cd:
-            parts.append(f"{a}Project_Cd = %s")
+            parts.append(f"UPPER(TRIM({a}Project_Cd)) = %s")
             params.append(self.project_cd)
         if self.tables is not None:
             if self.tables:
-                parts.append(f"{a}Table_Nm IN ({', '.join(['%s'] * len(self.tables))})")
+                parts.append(f"UPPER(TRIM({a}Table_Nm)) IN ({', '.join(['%s'] * len(self.tables))})")
                 params.extend(self.tables)
             else:
                 parts.append("1 = 0")
         if run_type and self.run_ty:
-            parts.append(f"{a}Run_Ty = %s")
+            parts.append(f"UPPER(TRIM({a}Run_Ty)) = %s")
             params.append(self.run_ty)
         if self.src_ids is not None:
-            parts.append(f"{a}Src_ID IN ({', '.join(['%s'] * len(self.src_ids))})")
+            parts.append(f"UPPER(TRIM({a}Src_ID)) IN ({', '.join(['%s'] * len(self.src_ids))})")
             params.extend(self.src_ids)
         return "".join(f" AND {p}" for p in parts), params
 
@@ -1161,8 +1161,8 @@ def resolve_scope(conn, project: Optional[str] = None, table_group: Optional[str
     elif groups:
         marks, values = db.in_list(groups)
         try:
-            rows = conn.execute(f"SELECT Table_Nm, Table_Grp_Cd FROM GOVT_RGLTRY_Table WHERE UPPER(Project_Cd) = %s "
-                                f"AND UPPER(Table_Grp_Cd) IN ({marks}) AND Active_Ind = 1", (project, *values)).fetchall()
+            rows = conn.execute(f"SELECT Table_Nm, Table_Grp_Cd FROM GOVT_RGLTRY_Table WHERE UPPER(TRIM(Project_Cd)) = %s "
+                                f"AND UPPER(TRIM(Table_Grp_Cd)) IN ({marks}) AND Active_Ind = 1", (project, *values)).fetchall()
         except Exception as e:  # noqa: BLE001
             raise ConfigError(f"table group {', '.join(groups)}: GOVT_RGLTRY_Table could not be read: "
                               f"{db.error_line(e)}") from None

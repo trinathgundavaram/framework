@@ -190,7 +190,7 @@ Keys by step:
 | `BATCH_CREATION` | `project` (required). When batches are due and their report dates come from the metadata (schedule codes, `Rpt_Period_Cd`, `GOVT_RGLTRY_BatchCalendar`; below). Optional: `table_group`, `run_type`, `table`, `period`, `lookback_days`, `lookback_weeks` | — |
 | `FILE_CHECK` | the scope (`project`, `table_group` or `table`, `run_type`; see "Scope of a run"), the NAS connection as for `FILE_LOAD` | `CHECK_CONTENT` and the file settings of `FILE_LOAD`; which checks a file gets is in `GOVT_RGLTRY_FileCheckConfig` |
 | `FILE_LOAD` | the scope (`project`, `table_group` or `table`, `run_type`) | `FILE_STORE` (`nas`), `ARCHIVE_FOLDER` (`Archive`), `ERROR_FOLDER` (`Error`), `CONTROL_REPORT_FOLDER` (`ControlReport`), `ERROR_LOG_FOLDER` (`ErrorLog`), `NAS_MIN_AGE_SECONDS` (120), `ARCHIVE_BY_YEAR` (`false`); for large files `INSERT_BATCH_ROWS` (2000), `INSERT_BATCH_BYTES` (500000), `LOAD_ENGINE` (`BATCH`, `FASTLOAD` or `AUTO`), `FASTLOAD_MIN_BYTES` (100000000), `CHECK_ON_LOAD` (`false`) — see "Large files" |
-| `FILE_RULES` | the scope; `gre` (the GRE's own Airflow Variable; every key optional: `meta_db` (default the Variable's `meta_db`), `environment` (`load_env`), `project_name` (`project`), `log_level` (the Variable's, `INFO`), `max_parallel_rules` (1), `connection_type` / `meta_connection` (`teradata`), `run_params` / `text_params` / `extra_filters` (none); plus `package_dir`, the folder holding the GRE's `run_rules.py`, default `<dags>/rules_engine`) | `RULE_ENGINE` (`gre` / `none`), `GRE_ENTRYPOINT`, `FILE_RULES_MODE` (`GATE`) |
+| `FILE_RULES` | the scope; `batch` (required when not started by EXPORT_LOAD); top-level `extra_filters` / `run_params` / `text_params` / `scope_filters` (like the GRE DAG, merged key by key, over the same keys under `gre`); `gre` (the GRE's own Airflow Variable; every key optional: `meta_db` (default the Variable's `meta_db`), `environment` (`load_env`), `project_name` (`project`), `log_level` (the Variable's, `INFO`), `max_parallel_rules` (1), `connection_type` / `meta_connection` (`teradata`), `batch_column` (`Btch_ID`) / `run_type_column` (`Run_Ty`), `run_params` / `text_params` / `extra_filters` / `scope_filters` (none); plus `package_dir`, the folder holding the GRE's `run_rules.py`, default `<dags>/rules_engine`) | `RULE_ENGINE` (`gre` / `none`), `GRE_ENTRYPOINT`, `FILE_RULES_MODE` (`GATE`) |
 | `OVERRIDE_DECISIONS` | the scope | — |
 | `BATCH_CLOSE` | the scope | — |
 | `NOTIFY` | the scope (no `project`: every pending event, including those of no project) | none needed: under Airflow the alerts are emailed through `smtp_default` to the Variable's `email_recipient` (from its first address); `NOTIFY_BACKEND` (`log` = write to the task log), `NOTIFY_FROM_EMAIL`, `DEFAULT_NOTIFY_EMAILS` change that |
@@ -356,8 +356,8 @@ that evening. It applies to the steps whose Variable has it (the examples: EXPOR
 pulled in the morning and exported in the evening).
 
 A held batch is listed under `held` in the step report (with the date it waits for); it is not a problem and does
-not fail the task. FILE_RULES leaves the loads of tables with an export table until their batch has been exported
-(`waiting_for_export` in its report), so the rules always read the export.
+not fail the task. FILE_RULES runs the batches EXPORT_LOAD exported; a batch named by hand that was not exported since
+its load waits (`waiting_for_export` in its report), so the rules always read the export.
 
 **Releasing early** (e.g. weekly data ready on Wednesday): trigger the DAG with `release` = `true` and the scope,
 for example `{"project": "CMS_UNIVERSE", "run_type": "WKLY", "release": "true"}` (or a `table_group`, a
@@ -403,8 +403,9 @@ Exp_Pre_Sql_Txt VARCHAR(8000), ADD Exp_Post_Sql_Txt VARCHAR(8000);`.
 
 Each batch is exported in one transaction (delete, then `INSERT ... SELECT` on Teradata; no row passes through
 Airflow) and recorded as `EXPORT_LOADED` in `GOVT_RGLTRY_RequestFileDetail`. A batch that fails is rolled back and
-reported (`EXPORT_LOAD_FAILED`, emailed); the others are still exported and the task fails at the end, so
-FILE_RULES is not triggered on a partial export.
+reported (`EXPORT_LOAD_FAILED`, emailed); the others are still exported and the task fails at the end. FILE_RULES
+is still started for the exported batches (a batch with a failed source is not handed on); with nothing exported it
+is not started.
 
 ## Time zone
 
@@ -839,17 +840,18 @@ The rules engine is not part of the load. `FILE_LOAD` validates the file, stages
 core; it never calls the rules engine and never waits for it.
 
 `FILE_RULES` is a separate step (DAG `GOVT_RGLTRY_CMS_UNIVERSE_FILE_RULES`), started by EXPORT_LOAD, which waits
-for it. It takes every **batch** whose loaded data has not had its rules yet (`Load_Stat = FILE_LOADED`,
-`Rules_Stat = NOT_RUN` or `ERROR`; a table with an export table only after the batch's export), one batch at a time,
-and runs that table's GRE rules on that batch's rows only, calling the GRE's `run_rules()` in the task:
+for it. It runs the **batches EXPORT_LOAD hands on** (the trigger's `handoff`: batch ID and run type of each exported
+batch), or, started by hand or by a schedule, the `batch` of the trigger form else of the Variable (no batch: the
+task fails). Every such batch runs again, also when its rules already ran; one batch at a time, the table's GRE
+rules on that batch's rows only, calling the GRE's `run_rules()` in the task:
 
 | GRE argument | Value |
 |---|---|
 | `rule_group`, `rule_variant` | The batch's table and run type (`CDAG2`, `MNT`), or the `GOVT_RGLTRY_RuleBinding` rows of the table |
 | `run_key` | The batch ID |
-| `extra_filters` | `{<gre.batch_column, default Btch_ID>: <batch ID>}` plus the Variable's `gre.extra_filters`: the GRE filters each rule's result and its record count to the batch |
-| `text_params` | The batch's values (`btch_id`, `run_ty`, `table_nm`, `project_cd`, report dates; `{name}` in a rule) and `run_type` / `batch_schedule` (written to `gre_exceptions`) plus `gre.text_params` |
-| `run_params` | Only the Variable's `gre.run_params` (each key also filters the record count by that column) |
+| `extra_filters` | The Variable's `extra_filters`, the `scope_filters` columns with the run's scope values, and always `{<batch_column, default Btch_ID>: <batch ID>, <run_type_column, default Run_Ty>: <run type>}`: the GRE filters each rule's result and its record count to the batch |
+| `text_params` | The batch's values (`btch_id`, `batch_id`, `run_ty`, `run_type`, `table_nm`, `project_cd`, report dates; `{name}` in a rule, any case) and `batch_schedule`, plus the Variable's `text_params`. The batch ID and run type win; a missing one is the GRE's `SQL_NULL` (`'{run_ty}'` becomes `NULL`) |
+| `run_params` | Only the Variable's `run_params` (each key also filters the record count by that column), without `btch_id` / `batch_id` / `run_ty` / `run_type` |
 | `project_name`, `process_name` | `gre.project_name` / `gre.process_name`, default the project |
 
 | Outcome | `Rules_Stat` of the batch's loads | What else happens |
@@ -857,20 +859,17 @@ and runs that table's GRE rules on that batch's rows only, calling the GRE's `ru
 | All rules pass | `PASSED` (`PASSED_WITH_WARNINGS` under `FILE_RULES_MODE` = `ANNOTATE`) | `FILE_RULES_PASSED` on the timeline |
 | A rule fails | `FAILED` | `FILE_RULES_FAILED` on the timeline, `RULES_VALIDATION_FAILED` audit event, emailed by `NOTIFY` |
 | No active rules, or no data rows | `SKIPPED` | nothing (no data rows: the GRE is not called) |
-| A rule could not run, or the GRE failed | `ERROR` | audited once, the batch is tried again on the next run, the task fails at the end |
+| A rule could not run, or the GRE failed | `ERROR` | audited once, the batch runs again the next time it is handed on or named, the task fails at the end |
 
 - A rule failure changes nothing else: the data stays in core and in the export, the batch keeps its status and
   closes as usual.
 - One batch at a time in one task, in the pool `gre_rules` (1 slot): the GRE tables are never written by two rules
   runs at once; EXPORT_LOAD waits, so the export tables are not written while their rules read them.
 - The GRE writes each rule's final SQL to the task log. `python -m govt_rgltry_framework.cli run --module FILE_RULES
-  --project <project>` runs the step by hand.
-- An EXPORT_LOAD with a failed batch fails and does not start FILE_RULES; the batches it did export get their rules
-  on the next EXPORT_LOAD (they stay `NOT_RUN`).
-- FILE_RULES has no `batch` key: a trigger narrows it with `table`, `run_type`, `source`. A batch whose rules ended is
-  not taken again; new data for it (reload, correction, reopen) runs them again after its re-export, under the same
-  `run_key`. To run them again without new data, set the batch's loads back to `Rules_Stat = 'NOT_RUN'` and trigger
-  FILE_RULES (runbook 11.26).
+  --project <project> --batch <Btch_ID>` runs the step by hand.
+- An EXPORT_LOAD with a failed batch fails, and still starts FILE_RULES for the batches it exported.
+- A rerun of a batch keeps its earlier GRE results, marked `active_ind = 'N'` (`gre_exceptions.etl_is_curr_ind = 'N'`);
+  the new ones are current. To run them again by hand, trigger FILE_RULES with `{"batch": "<Btch_ID>"}` (runbook 11.26).
 - The rules never change `Req_Stat` (`GOVT_RGLTRY_RequestControl`).
 
 
@@ -1329,11 +1328,10 @@ from `<gre meta_db>.gre_results`: `PASS` / `WARN` pass, `FAIL` marks the file's 
 warnings under ANNOTATE), anything else is a technical failure that is retried. This happens in the
 `FILE_RULES` step, after the core load (above). Use `RULE_ENGINE=none` to run no rules.
 
-The `gre` section of `govt_rgltry_cms_universe_file_rules_config_var` is passed on to `run_rules()`: `project_name`, `text_params` and
-`extra_filters` as written, and `run_params` merged with the file's context (the file's values win).
-`text_params` and `extra_filters` are the same for every file of the Variable: where they name a run type
-(e.g. `{"RUNTYPE": "MNT"}`, `{"run_ty": "MNT"}`), use a `runs` entry per project with its own `gre`
-values, or a second rules DAG with its own Variable. The rules run on the framework's Teradata connection.
+The `gre` section and the top-level `extra_filters` / `run_params` / `text_params` / `scope_filters` of
+`govt_rgltry_cms_universe_file_rules_config_var` are passed on to `run_rules()`, merged key by key (Variable, `runs`
+entry, trigger; the top level over `gre`; keys not case sensitive). The batch ID and run type always come from the
+batch (or the hand-off) and win over the same keys there. The rules run on the framework's Teradata connection.
 
 ## Validation status
 

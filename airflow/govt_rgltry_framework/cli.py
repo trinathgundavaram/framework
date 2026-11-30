@@ -66,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--share", help="FILE_LOAD: NAS share, as <server>/<share> or <share>")
     sp.add_argument("--file", help="FILE_LOAD: one file, its path inside the share (with --share)")
     sp.add_argument("--folder", help="FILE_LOAD: one folder inside the share (with --share)")
-    sp.add_argument("--batch", help="SOURCE_LOAD: Btch_ID(s) to pull, comma separated")
+    sp.add_argument("--batch", help="SOURCE_LOAD / EXPORT_LOAD / FILE_RULES: Btch_ID(s), comma separated")
     add("show-config", "print resolved settings (with their source) and the database target")
     sp = add("test-connection", "connect to the database and check the schema; with --source, an internal source")
     sp.add_argument("--source", help="Airflow Connection id of an internal source (Src_Conn_Cd)")

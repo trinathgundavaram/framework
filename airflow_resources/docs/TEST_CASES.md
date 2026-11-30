@@ -1,6 +1,6 @@
 # Government Regulatory Batch Framework – Test Cases (Airflow / Teradata)
 
-**Version:** framework 0.3.85. **Environment:** CMSUNIV DEV (`HSABC_DEV`, `CMSUNIV_FILELAND_DEV_T`,
+**Version:** framework 0.3.86. **Environment:** CMSUNIV DEV (`HSABC_DEV`, `CMSUNIV_FILELAND_DEV_T`,
 `CMSUNIV_STAGE_DEV_T`, `CMSUNIV_CORE_DEV_T`, `EXPORT_FEED_DEV_T`, NAS `chs_dms/Dev/OSS_Inbound/External/CMSUNIV`).
 Run types `DLY`, `WKLY`, `MNT`, `IN1`, `CMS`. Replace dates, batch IDs and sources with the ones of your run.
 
@@ -45,7 +45,7 @@ Run types `DLY`, `WKLY`, `MNT`, `IN1`, `CMS`. Replace dates, batch IDs and sourc
 
 | # | Item | How to check |
 |---|---|---|
-| P1 | Framework 0.3.85 and `rules_engine` deployed in the DAGs folder; the 11 CMS Universe DAGs (`GOVT_RGLTRY_CMS_UNIVERSE_*`) visible, no import errors | Airflow UI → DAGs; Browse → DAG import errors empty |
+| P1 | Framework 0.3.86 and `rules_engine` deployed in the DAGs folder; the 11 CMS Universe DAGs (`GOVT_RGLTRY_CMS_UNIVERSE_*`) visible, no import errors | Airflow UI → DAGs; Browse → DAG import errors empty |
 | P2 | Metadata tables from `sql/schema.sql` exist in `HSABC_DEV` (20 tables) | Q12 |
 | P3 | CMSUNIV configuration loaded (`examples/cmsuniv_setup.sql`), run types `DLY` / `WKLY` | `SELECT Run_Ty, Sched_Cd, SLA_Days FROM HSABC_DEV.GOVT_RGLTRY_RunType;` |
 | P4 | Staging and core tables created; feed tables `EXPORT_FEED_DEV_T.SDO_CMSUNIV_*` exist with `Btch_ID` and `Src_Data_Key` | `SHOW TABLE` on a few |
@@ -327,7 +327,7 @@ feed views (extract).
 | EX-17 | Pre / post once per batch | `Exp_Pre_Sql_Txt` inserting a log row, `Exp_Post_Sql_Txt` updating the batch's rows | Pre and post run once per batch (not per source), in order, logged with values |
 | EX-18 | Rollback | Make post fail (bad table) | Pre, every source's export and post rolled back; every source `FAILED`; old export rows still there; retried next run |
 | EX-19 | Multiple core tables | ODAG3 sources 51/140 (file core) and 40 (AZ core) | Each source exported from its own core table into the one export table |
-| EX-20 | Partial failure | Break one table's procedure | Other tables exported; task fails at the end; FILE_RULES not triggered on that run |
+| EX-20 | Partial failure | Break one table's procedure | Other tables exported; task fails at the end; FILE_RULES started for the exported batches only (`handoff` in its trigger conf); the DAG run still fails |
 | EX-21 | Extract / feed view | After EX-02 | `SELECT COUNT(*) FROM EXPORT_FEED_DEV_V.SDO_CMSUNIV_<table>_2022 WHERE Btch_ID = '<batch>'` = Q8 total; columns, formats and values as the CMS layout requires; no rows of other batches mixed |
 | EX-22 | Extract per run type | Batches of DLY and MNT exported | Feed shows each batch separately by `Btch_ID` / `Run_Ty` |
 | EX-23 | Wait for rules | EXPORT_LOAD with `wait_for_triggered` | Task `trigger_…file_rules` deferred until FILE_RULES ends; EXPORT_LOAD ends after it; next EXPORT_LOAD waits |
@@ -336,25 +336,38 @@ feed views (extract).
 
 ## 9. Data quality rules – FILE_RULES (RU)
 
-Runs after EXPORT_LOAD (or trigger FILE_RULES with `{"project":"CMSUNIV"}`). Check the task log, Q4 `Rules_Stat`, Q9.
+Runs after EXPORT_LOAD, for the batches it exported (or trigger FILE_RULES with `{"batch":"<Btch_ID>"}`). Check the task log, Q4 `Rules_Stat`, Q9.
 
 | ID | Test | Steps | Expected |
 |---|---|---|---|
-| RU-01 | Rules per exported batch | EX-02 for CDAG2 MNT | Log `FILE_RULES | <batch> | rule group(s) CDAG2/MNT`, `GRE rule_group=CDAG2 rule_variant=MNT run_key=<batch> extra_filters={'Btch_ID': '<batch>'}` |
+| RU-01 | Rules per exported batch | EX-02 for CDAG2 MNT | Log `FILE_RULES | 1 batch(es) from EXPORT_LOAD: <batch>`, `rule group(s) CDAG2/MNT`, `GRE rule_group=CDAG2 rule_variant=MNT run_key=<batch> | extra_filters: Btch_ID=<batch> (batch), Run_Ty=MNT (run type)` |
 | RU-02 | All sources at once | Batch with several sources | One GRE call per batch; rules see every source's rows of the batch only |
 | RU-03 | Rule SQL logged | RU-01 | Each rule's final SQL (with `$env` and the batch filter) at INFO |
 | RU-04 | Pass | Clean data | `Rules_Stat = PASSED` on the batch's loads; `FILE_RULES_PASSED` |
 | RU-05 | Fail | Data breaking a rule | `FAILED`; `FILE_RULES_FAILED`; `RULES_VALIDATION_FAILED` emailed; data and export unchanged; task succeeds |
 | RU-06 | Results keyed by batch | RU-04 / 05 | Q9: `gre_results.run_key` = batch; `gre_exceptions.run_type` = run type, `batch_schedule` = batch |
-| RU-07 | Not exported yet | Load without export (table has an export) | Listed `waiting_for_export`; rules not run |
+| RU-07 | Not exported yet | Trigger FILE_RULES with a batch loaded but not exported since (table has an export) | Listed `waiting_for_export`; rules not run |
 | RU-08 | No rules | Table / run type with no active rules | `SKIPPED` |
 | RU-09 | No data | Batch with 0 rows | `SKIPPED`; GRE not called |
-| RU-10 | Rule error | Break one rule's SQL | `ERROR`; `RULES_ENGINE_TECHNICAL_FAILURE` emailed once; other batches still run; task fails at the end; retried next run |
-| RU-11 | Rerun after reload | Reload + re-export a batch | Rules run again with the same `run_key`; results refreshed (no duplicates) |
+| RU-10 | Rule error | Break one rule's SQL | `ERROR`; `RULES_ENGINE_TECHNICAL_FAILURE` emailed once; other batches still run; task fails at the end; runs again the next time the batch is handed on or named |
+| RU-11 | Rerun after reload | Reload + re-export a batch | Rules run again with the same `run_key`; earlier `gre_results` rows `active_ind = 'N'`, new ones `'Y'` |
 | RU-12 | Variant empty | Rules with empty `RULE_VARIANT` | Run for every run type |
 | RU-13 | Binding override | `GOVT_RGLTRY_RuleBinding` row naming another group | That group runs instead |
 | RU-14 | One at a time | Two FILE_RULES runs at once | Second waits for the `gre_rules` pool slot |
-| RU-15 | Per table group | FILE_RULES Variable `runs` per table group | One task per group in the same DAG run |
+| RU-15 | Per table group | FILE_RULES Variable `runs` per table group, triggered with a batch | One task per group; each runs the batch only when it is in its group, the others report `not in ...` |
+| RU-16 | Hand-off only | EXPORT_LOAD exports 2 of 5 open batches' tables (others have no export table) | FILE_RULES trigger conf `handoff` lists the exported batches and run types; FILE_RULES runs only those |
+| RU-17 | Nothing exported | EXPORT_LOAD with no batch to export | Task `check_exported` skipped; FILE_RULES not started; EXPORT_LOAD DAG run succeeds |
+| RU-18 | Failed source not handed on | Batch with 2 sources, one fails to export | That batch not in `handoff`; other exported batches are |
+| RU-19 | Manual without batch | Trigger FILE_RULES with `{}` (no `batch` in the Variable) | Task fails: `FILE_RULES needs the batch ID(s) to run` |
+| RU-20 | Manual with batches | Trigger `{"batch": "<B1>,<B2>"}` | Both run, one at a time; run type from the batch (`run type MNT (from the batch)`) |
+| RU-21 | Rerun of a finished batch | RU-20 again with no data change | Rules run again; `Rules_Stat` overwritten; earlier GRE results `active_ind = 'N'`, `gre_exceptions.etl_is_curr_ind = 'N'` |
+| RU-22 | Hand-off wins | FILE_RULES Variable has `batch`; started by EXPORT_LOAD | Log `batch ... not used: the batches handed on by EXPORT_LOAD are run` |
+| RU-23 | Run type given | Trigger `{"batch": "<MNT batch>", "run_type": "QTR"}` | Warning `run type QTR from the trigger or the Variable is used; the batch's own run type is MNT`; variant QTR; `Run_Ty = 'QTR'` filter |
+| RU-24 | Filters like the GRE DAG | Variable `"extra_filters": {"Plan_Cd": "H1"}`, `"gre": {"extra_filters": {"PLAN_CD": "H2"}}`; trigger `"extra_filters": {"Lob": "MA"}` | Warning that `PLAN_CD` is set at the top and under gre; log `extra_filters: Plan_Cd=H1 (Variable), Lob=MA (Variable), Btch_ID=… (batch), Run_Ty=… (run type)` |
+| RU-25 | Batch values win | Variable `"text_params": {"RUN_TY": "X"}`, `"extra_filters": {"btch_id": "X"}` | Warning `... replaced by the batch's own value`; the rule sees the batch's values |
+| RU-26 | Tokens in any case | Rule with `'{BTCH_ID}'`, `'$Batch_Id'`, `'{RUN_TYPE}'` | All replaced with the batch's values; no `Unresolved parameter token` |
+| RU-27 | Scope filter | Variable `"scope_filters": {"source": "Src_ID"}`, trigger `{"batch": "<B>", "source": "51"}` | `Src_ID=51 (scope)` in the log; with `"source": "51,52"` the batch is `ERROR`: `give one` |
+| RU-28 | Rule group case | `gre_rules.rule_group` `cdag2`, binding / table `CDAG2` | Rules found and run; the rerun marks the earlier results `N` |
 
 ---
 
@@ -417,7 +430,7 @@ Trigger BATCH_CLOSE on / after the close date. Check Q1 / Q2 / Q5.
 | AD-02 | `health` / `health --project UMCM` | Loads in progress for long, rejected counts by reason; with `--project` only that project's |
 | AD-03 | `locks` / `release-lock --key <key>` | Lists locks; removes the given one |
 | AD-04 | `close-batch`, `close-batches` | Closes as CL-10 |
-| AD-05 | `run --module FILE_RULES --project CMSUNIV` | Same as the DAG step |
+| AD-05 | `run --module FILE_RULES --project CMSUNIV --batch <Btch_ID>` | Same as the DAG step; without `--batch`: `needs the batch ID(s)` |
 | AD-06 | `show-config`, `list-modules`, `test-connection` | Output without passwords |
 
 ---

@@ -1,7 +1,7 @@
 # Government Regulatory Batch Framework – Operational Runbook
 
 **Audience:** business analysts, operations and support staff who set up and run projects on the framework, without
-reading the code. **Version:** framework 0.3.85 (Airflow 3 / Teradata).
+reading the code. **Version:** framework 0.3.86 (Airflow 3 / Teradata).
 
 **How to use this page**
 
@@ -311,18 +311,20 @@ emails do not replace it: many alerts (a rejected file, a missing source, a stuc
 
 ### 2.12 FILE_RULES (data quality rules)
 
-Runs the GRE rules of each **exported batch**, one batch at a time, by calling the GRE code in `<dags>/rules_engine`
-directly (no other DAG). EXPORT_LOAD starts it and **waits until it ends** (`wait_for_triggered`), so the export
+Runs the GRE rules of the batches **EXPORT_LOAD hands on** (or the batches named in a manual run), one batch at a
+time, by calling the GRE code in `<dags>/rules_engine` directly (no other DAG). EXPORT_LOAD starts it and **waits until it ends** (`wait_for_triggered`), so the export
 tables are not written while their rules read them; FILE_RULES runs in the Airflow pool `gre_rules` (1 slot), so
 two rules runs never write the GRE tables at the same time.
 
 | For each batch | Value |
 |---|---|
-| Which batches | Batches whose loaded data has not had its rules yet; a table with an export table only after the batch's export |
+| Which batches | Started by EXPORT_LOAD: the batches it exported in that run (`handoff`). Started by hand or by a schedule: the `batch` of the trigger form, else of the Variable (several: comma separated). **No batch = the run fails** (`FILE_RULES needs the batch ID(s)`) |
+| Again every run | A batch is run again every time it is handed on or named, also when its rules already ran (e.g. after a manual data fix or a rule change). The GRE marks the batch's earlier results `active_ind = 'N'` (`gre_exceptions`: `etl_is_curr_ind = 'N'`) and records the new ones; `Rules_Stat` is overwritten |
+| Batch ID and run type | From EXPORT_LOAD when it started the run (they win over the trigger form and the Variable); otherwise the batch from the form or the Variable and the run type from the form's or Variable's `run_type`, else the batch's own. A run type that differs from the batch's own is used, with a warning |
 | Rule group / variant | The batch's table / run type (`CDAG2` / `MNT`): the GRE runs the group's rules with that variant and those without one. A `GOVT_RGLTRY_RuleBinding` row (5.12) names other groups |
-| `run_key` | The batch ID: a rerun of the batch refreshes its results and exceptions; `gre_results` / `gre_exceptions` join to `GOVT_RGLTRY_RequestControl` by `run_key = Btch_ID` |
-| Rows checked | Only the batch's: `extra_filters` `<batch column> = <Btch_ID>` (`gre.batch_column`, default `Btch_ID`) |
-| `text_params` | `btch_id`, `run_ty`, `table_nm`, `project_cd`, report dates (for `{name}` in a rule), and `run_type` / `batch_schedule` for `gre_exceptions` |
+| `run_key` | The batch ID; `gre_results` / `gre_exceptions` join to `GOVT_RGLTRY_RequestControl` by `run_key = Btch_ID` |
+| Rows checked | Always the batch's and run type's: `extra_filters` `<batch column> = <Btch_ID>` and `<run type column> = <Run_Ty>` (`batch_column`, default `Btch_ID`; `run_type_column`, default `Run_Ty`), plus the Variable's own `extra_filters` and `scope_filters` (9.8) |
+| Values in a rule | `{btch_id}` `{batch_id}` `{run_ty}` `{run_type}` (or `$btch_id` ...), in any case, are the batch's values; a missing one becomes `NULL` (`'{run_ty}'` with its quotes becomes `NULL`). Also `table_nm`, `project_cd`, report dates, `batch_schedule` and the Variable's `text_params` |
 | `project_name` / `process_name` | The project (`CMSUNIV`); recorded by the GRE |
 
 | Result | `Rules_Stat` of the batch's loads | Timeline / alert | Task |
@@ -333,23 +335,26 @@ two rules runs never write the GRE tables at the same time.
 | The batch has no data rows | `SKIPPED` (the GRE is not called) | — | Success |
 | A rule could not run, or the GRE failed | `ERROR`, tried again on the next run | `RULES_ENGINE_TECHNICAL_FAILURE` (emailed once) | Fails at the end; the other batches still run |
 
-Options: the scope (`project`, `table_group`, `table`, `run_type`, `source`), `as_of`. Each rule's final SQL is in the task log.
+Options: `batch`, the scope (`project`, `table_group`, `table`, `run_type`, `source`), `as_of`, and the filters
+`extra_filters`, `run_params`, `text_params`, `scope_filters` (9.8). Each rule's final SQL is in the task log, and one
+line per batch lists every filter and where it came from, e.g.
+`extra_filters: Plan_Cd=H1234 (Variable), Src_ID=51 (scope), Btch_ID=<batch> (batch), Run_Ty=MNT (run type)`.
 
-- **Which batches a run takes:** every pending batch of its scope. FILE_RULES has **no `batch` key**: to reach one
-  batch, narrow the scope with `table`, `run_type` and `source` (11.26). The scope is the trigger's when the run was
-  started with one (EXPORT_LOAD passes on the scope of its own trigger), otherwise the FILE_RULES Variable's (9.8).
+- **Which batches a run takes:** only the handed-on or named ones. A named batch outside the run's scope, or a batch
+  ID that does not exist, is reported (`not run: ...`) and fails the run at the end; a batch without loaded data is
+  `skipped: no loaded data`. A named batch of a table with an export table that was not exported since its load waits
+  (`waiting for EXPORT_LOAD`).
 - **The rules do not change the batch:** `Req_Stat` (8.11), the close and the export do not depend on them. A batch
   whose rules failed still closes and is exported; the failure is the `RULES_VALIDATION_FAILED` email and the
   timeline event.
-- **Not twice:** a batch whose rules ended (`PASSED`, `PASSED_WITH_WARNINGS`, `FAILED`, `SKIPPED`) is not taken again
-  by a later run or a trigger. New data for the batch (reload, late file, correction, reopen, re-pull) gives its new
-  load `NOT_RUN`: after the re-export the rules run again under the same `run_key` and the GRE's results of the batch
-  are refreshed. A re-export without new data does not run them again. To run them again by hand: 11.26.
+- **Every time:** EXPORT_LOAD exports every open batch on each run, so the rules of every open batch run again after
+  each export; earlier results stay in the GRE tables marked as no longer current. To run them by hand: 11.26.
 - **Several batches, several run types:** one batch at a time, each with its own `run_key`, `extra_filters` and
-  variant; a batch never sees another's rows. A batch in `ERROR` does not stop the others; one waiting for its export
-  is left for the next run.
-- **After a failed EXPORT_LOAD** (a batch could not be exported, e.g. a lock timeout) FILE_RULES is not started; the
-  batches it did export get their rules on the next EXPORT_LOAD (they stay `NOT_RUN`).
+  variant; a batch never sees another's rows. A batch in `ERROR` does not stop the others; it runs again the next time
+  it is handed on or named.
+- **After a partly failed EXPORT_LOAD** (some batches exported, some failed, e.g. a lock timeout) FILE_RULES starts for
+  the exported batches only; a batch with any source that failed is not handed on. When EXPORT_LOAD exported no batch,
+  FILE_RULES is not started (the task `check_exported` is skipped).
 
 ### 2.11 Command line (admin)
 
@@ -1458,7 +1463,7 @@ the framework fills in everything else. A CMSUNIV DEV Variable (`airflow_resourc
 | `settings` | none | Framework settings that differ from their default (9.4) |
 | `pool` | none | An Airflow pool for the step's task (FILE_RULES: `gre_rules`, 1 slot, created under Admin → Pools). The scheduled and the ad-hoc EXPORT_LOAD of a project: one shared pool with 1 slot, so they never export at the same time (11.25) |
 | `wait_for_triggered` | `false` | `true`: the `trigger_dags` tasks wait until the started DAG ends (deferred: no worker slot held; needs the Airflow triggerer) and fail if it fails. EXPORT_LOAD: `true` |
-| `gre` | from the Variable | GRE rules engine settings (FILE_RULES only), all optional: `batch_column` (`Btch_ID`: the batch column of the rules' tables / views), `meta_db` (the GRE tables' database, default `meta_db`), `environment` (`load_env`, for `$env` in rules), `project_name` / `process_name` (the project), `log_level`, `max_parallel_rules` (1), `package_dir` (`<dags>/rules_engine`), `run_params` / `text_params` / `extra_filters` (added to the framework's) |
+| `gre` | from the Variable | GRE rules engine settings (FILE_RULES only), all optional: `batch_column` (`Btch_ID`: the batch column of the rules' tables / views), `run_type_column` (`Run_Ty`: their run type column), `meta_db` (the GRE tables' database, default `meta_db`), `environment` (`load_env`, for `$env` in rules), `project_name` / `process_name` (the project), `log_level`, `max_parallel_rules` (1), `package_dir` (`<dags>/rules_engine`), `run_params` / `text_params` / `extra_filters` / `scope_filters` (better at the top level of the Variable: 9.8). Keys are not case sensitive |
 
 **Success / failure emails and NOTIFY are different.** The success / failure emails (`email_recipient`) say whether
 the DAG run worked. NOTIFY emails the **business alerts** the steps record in `GOVT_RGLTRY_ExceptionsAudit`: which
@@ -1549,7 +1554,7 @@ export FRAMEWORK_METADATA_SCHEMA=HSABC_DEV FRAMEWORK_ENVIRONMENT=DEV
 | `python -m govt_rgltry_framework.cli close-batch --btch-id <Btch_ID> --closed-by <you> [--src-id <Src_ID>]` | Closes a batch (or one source of it) by hand |
 | `python -m govt_rgltry_framework.cli test-connection --source <Src_Conn_Cd> --db-type SQLSERVER` | Tests an internal source's connection (the Airflow Connection must be available, e.g. `AIRFLOW_CONN_<ID>`) |
 | `python -m govt_rgltry_framework.cli show-config` | The settings in effect and where each came from |
-| `python -m govt_rgltry_framework.cli run --module <STEP> --project CMSUNIV [--source 10,11] [--as-of <date>]` | Runs any step by hand, also `FILE_RULES` |
+| `python -m govt_rgltry_framework.cli run --module <STEP> --project CMSUNIV [--source 10,11] [--as-of <date>]` | Runs any step by hand, also `FILE_RULES` (with `--batch <Btch_ID>`) |
 
 ### 9.6 One DAG at several times (timed runs)
 
@@ -1630,9 +1635,31 @@ task (9.6), the trigger's JSON (or the trigger form). The scope keys are `projec
 
 - a chain started by hand for one table, run type or source stays on it;
 - a scheduled run passes nothing on: each started DAG uses its own Variable's scope. Put the same scope in the next
-  DAG's Variable when it should always stay narrowed (e.g. `run_type` `CMS` in an ad-hoc EXPORT_LOAD does not reach
-  FILE_RULES: FILE_RULES then takes every pending batch of its own scope; batches not exported yet just wait);
+  DAG's Variable when it should always stay narrowed;
+- EXPORT_LOAD also hands on the batch IDs and run types it exported (`handoff`), only to FILE_RULES; FILE_RULES runs
+  exactly those batches;
 - `batch`, `release`, `hold` and `period` are never passed on.
+
+**FILE_RULES filters (like the GRE DAG).** In the FILE_RULES Variable, a `runs` entry or a trigger, at the top level
+(the older place under `gre` still works; the top level wins on the same key, with a warning). Keys are not case
+sensitive, and each is merged key by key: Variable, then `runs` entry, then trigger.
+
+| Key | What it does |
+|---|---|
+| `extra_filters` | `{"Plan_Cd": "H1234"}`: `column = 'value'` on every rule |
+| `scope_filters` | `{"source": "Src_ID"}`: a scope key (`project`, `table_group`, `table`, `run_type`, `source`) to a column; the run's value of that key becomes a filter. Only when set; with several values in the scope (e.g. `source` `51,52`) the batch fails with `give one` |
+| `run_params` | Values for `{name}` in a rule that also filter the record count by column |
+| `text_params` | Values for `{name}` in a rule only |
+| `batch_column` / `run_type_column` (under `gre`) | The batch / run type column of the rules' tables (`Btch_ID` / `Run_Ty`) |
+
+The batch ID and run type always win: `btch_id`, `batch_id`, `run_ty`, `run_type` in `run_params` / `text_params`, and
+the batch / run type column in `extra_filters`, are replaced by the batch's values (warning in the log).
+
+```json
+{"td_conn_var": "DEV", "meta_db": "HSABC_DEV", "load_env": "DEV", "project": "CMSUNIV",
+ "extra_filters": {"Plan_Cd": "H1234"}, "scope_filters": {"source": "Src_ID"},
+ "text_params": {"lob": "MA"}, "pool": "gre_rules"}
+```
 
 | DAG | Started by (CMSUNIV examples) | Starts | Trigger keys besides the scope |
 |---|---|---|---|
@@ -1642,7 +1669,7 @@ task (9.6), the trigger's JSON (or the trigger form). The scope keys are `projec
 | SOURCE_LOAD | Its schedule | EXPORT_LOAD | `batch`, `release`, `hold`, `as_of` |
 | EXPORT_LOAD | Its schedule, FILE_LOAD, SOURCE_LOAD | FILE_RULES (waits for it) | `batch`, `release`, `hold`, `as_of` |
 | EXPORT_LOAD_ADHOC (`run_type` `CMS` in its Variable) | By hand | FILE_RULES (waits for it) | `batch`, `release`, `hold`, `as_of` |
-| FILE_RULES | EXPORT_LOAD, EXPORT_LOAD_ADHOC, by hand | – | `as_of` (no `batch`: 11.26) |
+| FILE_RULES | EXPORT_LOAD, EXPORT_LOAD_ADHOC, by hand | – | `batch` (required by hand), `extra_filters`, `run_params`, `text_params`, `scope_filters`, `as_of` |
 | OVERRIDE_DECISIONS | FILE_LOAD, its schedule | – | `as_of` |
 | BATCH_CLOSE | Its schedule | BATCH_CREATION, NOTIFY | `hold`, `release`, `as_of` |
 | NOTIFY | BATCH_CLOSE, its schedule | – | `as_of` |
@@ -1740,7 +1767,7 @@ after new data, or with `close-batch`.
 **11.10 Re-pull an internal source.** Trigger SOURCE_LOAD with `{"batch": "<Btch_ID>"}` (replaces the rows; a closed
 batch needs its override).
 
-**11.11 Re-export a batch.** Trigger EXPORT_LOAD with `{"batch": "<Btch_ID>"}` (several: comma separated; an ad-hoc `CMS` batch from the ad-hoc DAG). It exports the batch even when held or not due, then starts FILE_RULES, which runs the rules only when the batch has a pending load (11.26).
+**11.11 Re-export a batch.** Trigger EXPORT_LOAD with `{"batch": "<Btch_ID>"}` (several: comma separated; an ad-hoc `CMS` batch from the ad-hoc DAG). It exports the batch even when held or not due, then starts FILE_RULES for it (11.26).
 
 **11.12 Close a batch by hand.** `close-batch` from the command line (2.11); every open source of the batch, or `--src-id` for
 one. Refused before the close date unless released.
@@ -1918,27 +1945,21 @@ than 5 minutes; or a run killed during an export left the lock (11.15). The task
 5. Optionally `"hold": ["CMS"]` in the scheduled EXPORT_LOAD, so `CMS` batches are exported only by the ad-hoc DAG
    (9.8).
 
-**11.26 Run the rules by hand, or again for a batch that already had them.** FILE_RULES runs every **pending** batch
-of its scope (loads `FILE_LOADED` with `Rules_Stat` `NOT_RUN` or `ERROR`; a table with an export table only after the
-batch's export since its load). It has no `batch` key.
+**11.26 Run the rules by hand, or again for a batch that already had them.** Trigger
+`GOVT_RGLTRY_CMS_UNIVERSE_FILE_RULES` with the batch (several: comma separated). It runs again also when its rules
+already ran, e.g. after a manual data fix or a rule change in the GRE; the earlier results are kept, marked as no
+longer current. No `Rules_Stat` update is needed.
 
-- *Rules of batches that are waiting:* trigger `GOVT_RGLTRY_CMS_UNIVERSE_FILE_RULES` with a scope, e.g.
-  `{"project": "CMSUNIV", "table": "ODAG1", "run_type": "DLY"}` (add `"source"` to narrow further).
-- *Export and rules of one batch:* trigger EXPORT_LOAD with `{"batch": "<Btch_ID>"}` (11.11); it starts FILE_RULES
-  and waits for it.
-- *Again, for a batch whose rules already ran* (`PASSED`, `FAILED`, `SKIPPED`), e.g. after a rule was changed in the
-  GRE: set its loads back to pending, then trigger FILE_RULES with the batch's table and run type:
-  ```sql
-  UPDATE HSABC_DEV.GOVT_RGLTRY_FileLoad SET Rules_Stat = 'NOT_RUN', LastUpdt_Dtts = CURRENT_TIMESTAMP(6), LastUpdt_ID = USER
-  WHERE Btch_ID = '<Btch_ID>' AND Load_Stat = 'FILE_LOADED';
-  ```
-  ```json
-  {"project": "CMSUNIV", "table": "<Table_Nm>", "run_type": "<Run_Ty>"}
-  ```
-  The rules run under the same `run_key` (the batch ID): the GRE's results and exceptions of the batch are
-  refreshed. Other pending batches of the scope run in the same run.
-- *Batches in `ERROR`* are tried again by every run; fix the cause (`RULES_ENGINE_TECHNICAL_FAILURE`, the GRE log and
-  `gre_rule_errors` for the `run_key`) and wait or trigger.
+```json
+{"batch": "<Btch_ID>"}
+```
+
+- *A different run type for the run:* add `"run_type": "<Run_Ty>"` (it is used even when the batch's own differs).
+- *Extra filters for this run only:* add `"extra_filters": {"<Column>": "<value>"}`; the Variable's other filters stay.
+- *Export and rules of one batch:* trigger EXPORT_LOAD with `{"batch": "<Btch_ID>"}` (11.11); it hands the batch to
+  FILE_RULES and waits for it.
+- *Batches in `ERROR`:* fix the cause (`RULES_ENGINE_TECHNICAL_FAILURE`, the GRE log and `gre_rule_errors` for the
+  `run_key`), then trigger again with the batch.
 - *Check the result:*
   ```sql
   SELECT f.Btch_ID, f.Src_ID, f.Load_ID, f.Rules_Stat, f.LastUpdt_Dtts FROM HSABC_DEV.GOVT_RGLTRY_FileLoad f
@@ -2063,11 +2084,13 @@ INFO - SOURCE_LOAD | 20261020_CMSUNIV_SNPCC1_DLY source 11 | Src_Sql_Txt on SQL_
 | A task ran past `execution_timeout_minutes` and later runs say "locked" | The killed task could not remove its locks | 11.15; raise `execution_timeout_minutes` (9.3) |
 | Export DAG run starts minutes after it was triggered | It waits for its own previous run, or for a slot in its pool | Expected; see the queued run in Airflow |
 | Export runs for hours | Every open batch is exported on every run; a procedure that ignores the batch and source repeats its work per source | 11.25, 5.11 |
-| Rules not run again after a trigger | The batch's rules already ended; FILE_RULES only takes pending loads | 11.26 |
-| FILE_RULES started by EXPORT_LOAD checks other batches too | A Variable's scope is not passed on, only a trigger's (9.8) | Expected (each batch is checked on its own); or set the scope in the FILE_RULES Variable / trigger the export with the scope |
-| `not taken from the trigger (set them in the Variable): batch` (FILE_RULES) | FILE_RULES has no `batch` key | Narrow with `table`, `run_type`, `source` (11.26) |
+| FILE_RULES `FILE_RULES needs the batch ID(s) to run` | Started by hand or by a schedule without `batch` | Trigger with `{"batch": "<Btch_ID>"}` or set `batch` in the Variable (11.26) |
+| FILE_RULES `batch ... not used: the batches handed on by EXPORT_LOAD are run` | Started by EXPORT_LOAD, with `batch` also in its Variable | Expected: the hand-off wins |
+| FILE_RULES `<Btch_ID>: not in ...` / `no such batch` | A named batch outside the run's scope, or a wrong batch ID | Check the batch ID and the Variable's scope |
+| FILE_RULES `scope_filters source: this run has several` | `scope_filters` maps `source`, and the scope has more than one | Give one `source` |
+| `Unresolved parameter token(s)` (GRE) | A `{name}` in a rule that is not a framework value or in `run_params` / `text_params` | Add it to the Variable's `text_params`, or fix the rule |
 | Rules `FAILED` but the batch closed and was exported | The rules do not hold the close or the export (2.12) | Expected; fix the data (reload) and the rules run again after the re-export |
-| FILE_RULES did not start after EXPORT_LOAD | A batch failed to export, so the DAG failed before its triggers | Fix the export failure; the next EXPORT_LOAD starts FILE_RULES for all exported batches |
+| FILE_RULES did not start after EXPORT_LOAD | EXPORT_LOAD exported no batch (`check_exported` skipped), or could not run | Expected when nothing was exported; otherwise fix the export failure |
 | No alert emails | NOTIFY not scheduled / not triggered, no `email_recipient` in its Variable, no `smtp_default` | Check 12.6 and the NOTIFY Variable |
 | Rules never run | Table has an export and the batch is not exported yet | Normal: rules wait for the export |
 | FILE_CHECK failed but FILE_LOAD started | At least one file passed (`check_passed`); the failed file is in `Error/` (`CHECK_MOVE_FAILED`) with its error log | Expected: the good files load; fix and resend the failed file. `file_check_result` keeps the run failed |
@@ -2172,6 +2195,7 @@ differs from `schema.sql` (no rows = up to date). A NOT NULL column that should 
 | 0.3.82 | `airflow_resources/sql/upgrade_0.3.82.sql`: renames only, no data changes. The 20 framework tables `Compliance<Name>` → `GOVT_RGLTRY_<Name>` (`CMS_ComplianceExceptionsAudit` → `CMS_GOVT_RGLTRY_ExceptionsAudit`), and the column `Cmplnc_Vrsn` → `Rpt_Version` in `GOVT_RGLTRY_DataSetSourceXwalk`, `GOVT_RGLTRY_RequestInTake` and `GOVT_RGLTRY_RequestControl`; it lists the row counts before and after. The rows above name the tables by their new names: on an installation older than 0.3.82, run them against the `Compliance*` names first, then this script. Airflow cutover: (1) pause the DAGs; (2) run the script; (3) in the DAGs folder replace `compliance_framework/` with `govt_rgltry_framework/` and the DAG files `compliance_umcm_*.py` / `osstd_core_cms_compliance_*.py` with `govt_rgltry_umcm_*.py` / `govt_rgltry_cms_universe_*.py` (DAG ids `GOVT_RGLTRY_UMCM_*`, `GOVT_RGLTRY_CMS_UNIVERSE_*`); (4) create each Variable under its new key (`govt_rgltry_umcm_<step>_config_var`, `govt_rgltry_cms_universe_<step>_config_var`) with the old content, `trigger_dags` changed to the new DAG ids, and `snow_assignment_group` set (the code has no default: without it a failed task opens no ServiceNow incident); (5) unpause the new DAGs; (6) delete the old DAGs (their run history stays under the old ids until then) and the old Variables. Tags: the `Compliance` and `Compliance_Batch_Framework` tags are gone (no default tags in the code); each Variable sets its project's tag in `tags` (`Universe`, `UMCM`) and the step's name is still added. Variable keys: the Teradata Connection is read only from `td_conn_var` (no longer from `connection_id` or `gre.connection_id`) and the environment only from `load_env` (no longer from `environment` or `gre.environment`); move any such key to `td_conn_var` / `load_env`. The Connection `compliance_teradata` and the email subjects do not change |
 | 0.3.84 | No database change. New file check `INVALID_CHARACTERS` (8.6): `Check_Val_Txt` lists characters, comma separated (e.g. `<,>,~`); a file with any of them in its header, data rows or trailer fails FILE_CHECK and is rejected by FILE_LOAD, each line reported with the characters found. Nothing changes for files without such a row |
 | 0.3.85 | `airflow_resources/sql/upgrade_0.3.85.sql`: the alerts table `CMS_GOVT_RGLTRY_ExceptionsAudit` renamed to `GOVT_RGLTRY_ExceptionsAudit`, rename only. Run it with the DAGs paused before deploying 0.3.85 (skip it where the table already has the new name); the code reads and writes only the new name |
+| 0.3.86 | No database change. **FILE_RULES runs the batches EXPORT_LOAD hands on**: EXPORT_LOAD passes the batch IDs and run types it exported (`handoff`; a batch with a failed source is not passed; with nothing exported FILE_RULES does not start, after a partial failure it starts for the exported ones). By hand or on a schedule FILE_RULES needs `batch` (trigger form, else Variable; several comma separated), otherwise it fails. Every handed-on or named batch runs again, also when its rules already ran; the GRE marks the earlier results as not current. The batch ID and run type always filter the rules (`Btch_ID`, `Run_Ty`; `run_type_column` setting) and fill `{btch_id}` `{batch_id}` `{run_ty}` `{run_type}` in any case (missing = `NULL`), over any same key in the Variable. New in the FILE_RULES Variable, `runs` entries and trigger: top-level `extra_filters`, `run_params`, `text_params`, `scope_filters` (merged key by key, top level over `gre`). Nothing case sensitive: the `gre` keys, scope and batch lookups (`UPPER(TRIM())`), config lookups (`TRIM` added, so a padded `Src_ID` matches). Needs the GRE engine update of the same date (tokens, rule group / variant, project / process and the rerun marking not case sensitive; `SQL_NULL`) |
 | 0.3.83 | No database change. `td_conn_var` and `load_env` are required in every Variable, like `meta_db` (no `compliance_teradata` or `DEV` default): a Variable without one fails the task with `'<key>' is required in Airflow Variable '<variable>'`. The command line needs `FRAMEWORK_ENVIRONMENT` ("ENVIRONMENT is required" without it). `wdc_comp_oper_nas_var` is required in the FILE_CHECK, FILE_LOAD and FILE_MOVE Variables (no `comp_oper_creds` default): add `"wdc_comp_oper_nas_var": "comp_oper_creds"` (or your NAS Connection id) to those Variables before deploying. CMS Universe gets the ad-hoc export DAG `GOVT_RGLTRY_CMS_UNIVERSE_EXPORT_LOAD_ADHOC` (Variable `govt_rgltry_cms_universe_export_load_adhoc_config_var`, `run_type` `CMS`), like UMCM: copy the DAG file, create the Variable, and release CMS requests from that DAG; the scheduled export DAG is unchanged. `CONTROL_REPORT_FOLDER` and `ERROR_LOG_FOLDER` also take a full path (9.4); a folder name works as before. New standalone DAG FILE_MOVE (`GOVT_RGLTRY_<PROJECT>_FILE_MOVE`, 9.7 and 11.24): copies / moves files by name pattern from a folder to one or more folders; to use it copy the DAG file and create its Variable |
 
 ```sql

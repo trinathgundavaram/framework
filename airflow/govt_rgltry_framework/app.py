@@ -1,6 +1,7 @@
 """The application object and the steps (modules) it runs."""
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from functools import cached_property
@@ -287,9 +288,23 @@ def _file_check(app, p: dict) -> ModuleOutcome:
     return ModuleOutcome("FILE_CHECK", s, 1 if s.failed or s.errors else 0)
 
 
+def _handoff(text) -> Optional[list]:
+    """The batches a step handed on ([{batch, run_type}] as JSON); None when nothing was handed on."""
+    if text in (None, ""):
+        return None
+    try:
+        items = json.loads(text) if isinstance(text, str) else text
+    except ValueError:
+        raise ConfigError(f"handoff must be a JSON list of {{batch, run_type}}, got {text!r}") from None
+    if not isinstance(items, list) or not all(isinstance(i, dict) and i.get("batch") for i in items):
+        raise ConfigError(f"handoff must be a JSON list of {{batch, run_type}}, got {text!r}")
+    return [{str(k).lower(): v for k, v in i.items()} for i in items]
+
+
 def _file_rules(app, p: dict) -> ModuleOutcome:
     """A file that fails its rules is audited and emailed (exit 0); exit 1 = the rules engine could not run."""
-    s = app.rules_runner.run(_scope(app, p))
+    names = [n.strip() for n in (p.get("batch") or "").split(",") if n.strip()]
+    s = app.rules_runner.run(_scope(app, p), names or None, _handoff(p.get("handoff")))
     return ModuleOutcome("FILE_RULES", s, 1 if s.errors else 0)
 
 
@@ -347,9 +362,10 @@ MODULES: dict[str, ModuleSpec] = {m.name: m for m in (
                       "no batch; one project (--project) or every project",
         required=(), optional=(Param("project"), *SCOPE), handler=_file_check),
     ModuleSpec(
-        "FILE_RULES", "run the bound rules on the files already loaded to core that have not had them yet; "
-                      "one project (--project) or every project. It never blocks or undoes a load",
-        required=(), optional=(Param("project"), *SCOPE), handler=_file_rules),
+        "FILE_RULES", "run the bound rules of the batches handed on by EXPORT_LOAD (handoff), else of the batches "
+                      "named in --batch (comma separated), again on every run; the batch ID and run type always "
+                      "filter the rules. It never blocks or undoes a load",
+        required=(), optional=(Param("project"), *SCOPE, Param("batch"), Param("handoff")), handler=_file_rules),
     ModuleSpec(
         "OVERRIDE_DECISIONS", "apply approved REUSE overrides and expire the ones that ran out; "
                               "one project (--project) or every project",

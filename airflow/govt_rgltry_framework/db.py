@@ -376,8 +376,8 @@ def in_list(values: Sequence) -> tuple[str, list]:
 
 
 def table_exists(conn: Connection, database: str, table: str) -> bool:
-    return conn.execute("SELECT 1 AS ok FROM DBC.TablesV WHERE UPPER(DatabaseName) = UPPER(%s) "
-                        "AND UPPER(TableName) = UPPER(%s)", (database, table)).fetchone() is not None
+    return conn.execute("SELECT 1 AS ok FROM DBC.TablesV WHERE UPPER(TRIM(DatabaseName)) = UPPER(%s) "
+                        "AND UPPER(TRIM(TableName)) = UPPER(%s)", (database, table)).fetchone() is not None
 
 
 def schema_exists(conn: Connection, schema: str) -> bool:

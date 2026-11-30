@@ -781,21 +781,21 @@ When is a batch exported:
 
 ### 6.7 FILE_RULES
 
-Runs the GRE data quality rules on each batch whose loaded data has not had its rules yet. Started by EXPORT_LOAD. Rules never change the batch status, the export or the close.
+Runs the GRE data quality rules on the batches EXPORT_LOAD hands on: the batch IDs and run types it exported in that run. Started by hand or by a schedule, it runs the batches named in `batch` (trigger form, else Variable; several comma separated). Without a batch the run fails. Rules never change the batch status, the export or the close.
 
 - **Timing:** EXPORT_LOAD waits for FILE_RULES to finish, so the export tables are not written while the rules read them.
 - **Pool:** FILE_RULES runs in the pool `gre_rules` (1 slot), so two rules runs never write the GRE tables at once.
 - **Order:** one batch at a time. A batch never sees another batch's rows.
-- **Errors:** a batch in `ERROR` does not stop the others. A batch waiting for its export is left for the next run.
-- **No `batch` key:** narrow the run with `table`, `run_type` and `source`.
-- **Not run twice:** a batch whose rules have ended is not taken again. New data for the batch (reload, late file, correction, re-pull) gives the new load `NOT_RUN`, so the rules run again after the re-export.
-- **After a failed EXPORT_LOAD:** FILE_RULES is not started. The batches that were exported get their rules on the next EXPORT_LOAD.
+- **Errors:** a batch in `ERROR` does not stop the others. It runs again the next time it is handed on or named. A named batch not exported since its load waits for its export.
+- **Every time:** a handed-on or named batch runs again, also when its rules already ran (for example after a manual data fix or a rule change). The GRE marks the earlier results as no longer current and records the new ones.
+- **Batch ID and run type:** from EXPORT_LOAD when it started the run; they win over the trigger form and the Variable. By hand: the batch from the form or the Variable, the run type from `run_type`, else the batch's own.
+- **After a partly failed EXPORT_LOAD:** FILE_RULES starts for the exported batches only. A batch with a source that failed is not handed on. When nothing was exported, FILE_RULES is not started.
 
 
 | Table | Read / Write | Used for |
 |---|---|---|
-| `GOVT_RGLTRY_FileLoad` | Read / Write | Loads with `Load_Stat = FILE_LOADED` and `Rules_Stat = NOT_RUN` or `ERROR`. Writes `Rules_Stat` |
-| `GOVT_RGLTRY_RequestControl` | Read | Batch details passed to the rules |
+| `GOVT_RGLTRY_FileLoad` | Read / Write | The batch's loads with `Load_Stat = FILE_LOADED` (any `Rules_Stat`). Writes `Rules_Stat` |
+| `GOVT_RGLTRY_RequestControl` | Read | The handed-on or named batch, and its details passed to the rules |
 | `GOVT_RGLTRY_RuleBinding` | Read | Which GRE rule groups to run |
 | `GOVT_RGLTRY_ExportConfig` | Read | A table with an export waits for the batch's export |
 | `GOVT_RGLTRY_RequestFileDetail` | Read / Write | Export time of the batch. Writes `FILE_RULES_PASSED` / `FILE_RULES_FAILED` |
@@ -821,18 +821,29 @@ What is passed to GRE for each batch:
 
 | Item | Value |
 |---|---|
-| `run_key` | The batch ID. A rerun replaces the batch's results |
-| `extra_filters` | `Btch_ID = <batch>`. Only the batch's rows are checked |
-| `text_params` | `btch_id`, `run_ty`, `table_nm`, `project_cd`, report dates, for `{name}` in a rule |
+| `run_key` | The batch ID. A rerun marks the batch's earlier results as not current |
+| `extra_filters` | Always `Btch_ID = <batch>` and `Run_Ty = <run type>`, plus the Variable's `extra_filters` and `scope_filters`. Only the batch's rows are checked |
+| Values in a rule | `{btch_id}`, `{batch_id}`, `{run_ty}`, `{run_type}` in any case are the batch's values; a missing one becomes `NULL`. Also `table_nm`, `project_cd`, report dates and the Variable's `text_params` |
+
+**Filters, like the GRE DAG.** Set them at the top of the FILE_RULES Variable, in a `runs` entry or in a trigger. Keys are not case sensitive. They are merged key by key: Variable, then `runs` entry, then trigger. The older place under `gre` still works; the top level wins on the same key.
+
+| Key | Example | What it does |
+|---|---|---|
+| `extra_filters` | `{"Plan_Cd": "H1234"}` | `Plan_Cd = 'H1234'` on every rule |
+| `scope_filters` | `{"source": "Src_ID"}` | The run's `source` becomes `Src_ID = '<source>'`. Also `project`, `table_group`, `table`, `run_type`. Only one value per key |
+| `run_params` | `{"year": "2026"}` | `{year}` in a rule; also filters the record count by that column |
+| `text_params` | `{"lob": "MA"}` | `{lob}` in a rule only |
+
+The batch ID and run type always win over the same keys in these settings. The task log shows every filter and where it came from, for example `Plan_Cd=H1234 (Variable), Src_ID=51 (scope), Btch_ID=<batch> (batch), Run_Ty=MNT (run type)`.
 
 | Result | `Rules_Stat` | Event |
 |---|---|---|
 | All rules passed | `PASSED` (`PASSED_WITH_WARNINGS` in ANNOTATE mode) | `FILE_RULES_PASSED` |
 | A rule failed | `FAILED` | `FILE_RULES_FAILED`, `RULES_VALIDATION_FAILED` (emailed) |
 | No active rules, or no data rows | `SKIPPED` | – |
-| GRE could not run | `ERROR`, tried again next run | `RULES_ENGINE_TECHNICAL_FAILURE` (emailed) |
+| GRE could not run | `ERROR`, runs again the next time the batch is handed on or named | `RULES_ENGINE_TECHNICAL_FAILURE` (emailed) |
 
-To run the rules again for a batch, set its loads' `Rules_Stat` back to `NOT_RUN` and trigger FILE_RULES with the batch's table, run type and source.
+To run the rules again for a batch, trigger FILE_RULES with `{"batch": "<Btch_ID>"}`.
 
 ---
 
@@ -1144,7 +1155,7 @@ Each DAG has one Variable (a JSON object). Put in only what differs from the def
 | `snow_assignment_group` | None | ServiceNow group for incidents. Without it no incident is opened |
 | `pool` | None | Airflow pool for the step task. FILE_RULES: `gre_rules` (1 slot). Both EXPORT_LOAD DAGs of a project: one shared pool with 1 slot |
 | `settings` | None | Framework settings that differ from the default (below) |
-| `gre` | None | FILE_RULES only: `batch_column` (default `Btch_ID`), `meta_db`, `environment`, `project_name`, `process_name`, `log_level`, `max_parallel_rules` (1), `package_dir`, `run_params`, `text_params`, `extra_filters` |
+| `gre` | None | FILE_RULES only: `batch_column` (default `Btch_ID`), `run_type_column` (default `Run_Ty`), `meta_db`, `environment`, `project_name`, `process_name`, `log_level`, `max_parallel_rules` (1), `package_dir`, `run_params`, `text_params`, `extra_filters` |
 
 The DAG success / failure emails tell whether a run worked. NOTIFY emails the business alerts (a rejected file, a missing source, a failed export). Many alerts do not fail any DAG, so schedule NOTIFY on its own as well (for example hourly).
 
@@ -1205,7 +1216,7 @@ Trigger keys override the Variable for that run. The database, the connections a
 ### Scope of a run and what is passed on
 
 - **Where the scope comes from**, later wins: the DAG's Variable, then the `runs` entry, then the trigger. Empty values in a trigger are ignored.
-- **What a DAG passes on** to the DAGs it starts: only the trigger's `project`, `table_group`, `table`, `run_type`, `source` and `as_of`. Never the Variable's scope, and never `batch`, `release`, `hold` or `period`.
+- **What a DAG passes on** to the DAGs it starts: only the trigger's `project`, `table_group`, `table`, `run_type`, `source` and `as_of`. Never the Variable's scope, and never `batch`, `release`, `hold` or `period`. EXPORT_LOAD also hands FILE_RULES the batch IDs and run types it exported.
   - A chain started by hand for one table, run type or source stays on it.
   - A scheduled run passes nothing on. Each started DAG uses its own Variable's scope. Put the same scope in the next DAG's Variable when it must always stay narrowed.
 - **Two DAGs of the same step** (EXPORT_LOAD and EXPORT_LOAD_ADHOC) can run at the same time. Give both the same pool with 1 slot so they never collide.
@@ -1220,7 +1231,7 @@ Trigger keys override the Variable for that run. The database, the connections a
 | SOURCE_LOAD | Schedule | EXPORT_LOAD | `batch`, `release`, `hold`, `as_of` |
 | EXPORT_LOAD | Schedule, FILE_LOAD, SOURCE_LOAD | FILE_RULES (waits) | `batch`, `release`, `hold`, `as_of` |
 | EXPORT_LOAD_ADHOC | By hand | FILE_RULES (waits) | `batch`, `release`, `hold`, `as_of` |
-| FILE_RULES | EXPORT_LOAD, by hand | – | `as_of` (no `batch` key) |
+| FILE_RULES | EXPORT_LOAD, by hand | – | `batch` (required by hand), `extra_filters`, `run_params`, `text_params`, `scope_filters`, `as_of` |
 | OVERRIDE_DECISIONS | FILE_LOAD, schedule | – | `as_of` |
 | BATCH_CLOSE | Schedule | BATCH_CREATION, NOTIFY | `hold`, `release`, `as_of` |
 | NOTIFY | BATCH_CLOSE, schedule | – | `as_of` |
@@ -1495,19 +1506,15 @@ UPDATE HSABC_DEV.GOVT_RGLTRY_BatchOverride SET Valid_Thru_Dt_Key = CURRENT_DATE 
 - Trigger with `table_group` or `table`, and/or `run_type`, and/or `source`. Example: `{"project": "CMSUNIV", "table_group": "ODAG,FA"}` or `{"project": "CMSUNIV", "source": "10,11"}`.
 - `"runs": [{"source": "10"}, {"source": "11"}]` gives one task per source.
 
-**Run the rules by hand, or again.** FILE_RULES runs every pending batch of its scope. It has no `batch` key.
-- *Waiting batches:* trigger FILE_RULES with a scope, e.g. `{"project": "CMSUNIV", "table": "ODAG1", "run_type": "DLY"}`.
-- *Export and rules of one batch:* trigger EXPORT_LOAD with `{"batch": "<Btch_ID>"}`. It starts FILE_RULES and waits for it.
-- *Again, for a batch whose rules already ran* (for example after a rule was changed): set its loads back to pending, then trigger FILE_RULES with the batch's table and run type. The GRE results of the batch are replaced.
-
-```sql
-UPDATE HSABC_DEV.GOVT_RGLTRY_FileLoad SET Rules_Stat = 'NOT_RUN', LastUpdt_Dtts = CURRENT_TIMESTAMP(6), LastUpdt_ID = USER
-WHERE Btch_ID = '<Btch_ID>' AND Load_Stat = 'FILE_LOADED';
-```
+**Run the rules by hand, or again.** Trigger FILE_RULES with the batch; several batches are separated with commas. The batch runs again also when its rules already ran, for example after a manual data fix or a rule change. No `Rules_Stat` update is needed.
 
 ```json
-{"project": "CMSUNIV", "table": "<Table_Nm>", "run_type": "<Run_Ty>"}
+{"batch": "<Btch_ID>"}
 ```
+
+- *Another run type for this run:* add `"run_type": "<Run_Ty>"`.
+- *Extra filters for this run only:* add `"extra_filters": {"<Column>": "<value>"}`.
+- *Export and rules of one batch:* trigger EXPORT_LOAD with `{"batch": "<Btch_ID>"}`. It hands the batch to FILE_RULES and waits for it.
 
 Check the result:
 
@@ -1701,11 +1708,11 @@ Every configured SQL is written to the task log as it runs: internal source quer
 | Batch closed `DATA_NOT_PROVIDED` / `MISSING` | Nothing arrived by the close date | Expected. For late data use `LATE_ARRIVAL` or `REOPEN` |
 | Carry-forward refused | Batch closed, run type without `Carry_Fwd_Ind`, or no earlier batch with data | Apply before the close run. Read the `OVERRIDE_INVALID_DETECTED` text |
 | Rules never run | Table has an export and the batch is not exported yet | Normal. Rules wait for the export |
-| Rules not run again after a trigger | The batch's rules already ended | Reset `Rules_Stat` to `NOT_RUN` (see "Run the rules by hand") |
+| FILE_RULES "needs the batch ID(s) to run" | Started by hand or by a schedule without `batch` | Trigger with `{"batch": "<Btch_ID>"}` |
 | Rules `FAILED` but the batch closed and was exported | Rules do not hold the close or the export | Expected. Fix the data. Rules run again after the re-export |
-| FILE_RULES did not start after EXPORT_LOAD | A batch failed to export, so the DAG failed before its triggers | Fix the export. The next EXPORT_LOAD starts FILE_RULES |
-| FILE_RULES checks other batches too | Only a trigger's scope is passed on, not a Variable's | Expected, or set the scope in the FILE_RULES Variable |
-| `not taken from the trigger: batch` (FILE_RULES) | FILE_RULES has no `batch` key | Narrow with `table`, `run_type`, `source` |
+| FILE_RULES did not start after EXPORT_LOAD | EXPORT_LOAD exported no batch (`check_exported` skipped), or could not run | Expected when nothing was exported. Otherwise fix the export |
+| FILE_RULES "scope_filters source: this run has several" | `scope_filters` maps `source` and the run has more than one | Give one `source` |
+| GRE "Unresolved parameter token" | A `{name}` in a rule with no value | Add it to the Variable's `text_params`, or fix the rule |
 | FILE_RULES "left for the next run: another run is evaluating it" | Another FILE_RULES run is on that batch | Nothing |
 | FILE_CHECK failed but FILE_LOAD started | At least one file passed. The failed file is in `Error/` | Expected. Fix and resend the failed file |
 | FILE_CHECK failed and FILE_LOAD did not start | No file passed | Fix and resend the files |

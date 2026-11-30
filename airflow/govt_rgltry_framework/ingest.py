@@ -350,7 +350,7 @@ class IngestPipeline:
         q = partial(db.fetch_all, self.conn)
         stale_before = self.clock.now() - timedelta(minutes=self.settings.heartbeat_stale_minutes)
         own, mine = ("", ()) if not project_cd else (
-            " AND Cfg_ID IN (SELECT Cfg_ID FROM GOVT_RGLTRY_SourceFileConfig WHERE UPPER(Project_Cd) = %s)", (code(project_cd),))
+            " AND Cfg_ID IN (SELECT Cfg_ID FROM GOVT_RGLTRY_SourceFileConfig WHERE UPPER(TRIM(Project_Cd)) = %s)", (code(project_cd),))
         return {
             "stale_loads": q(
                 f"""SELECT Load_ID, File_Path, Load_Stat, LastUpdt_Dtts FROM GOVT_RGLTRY_FileLoad
@@ -464,10 +464,10 @@ class IngestPipeline:
         """The batch a file belongs to (D-78)."""
         rows = self.conn.execute(
             """SELECT * FROM GOVT_RGLTRY_RequestControl
-                WHERE Project_Cd=%s AND Table_Nm=%s AND Src_ID=%s AND Run_Ty=%s
+                WHERE UPPER(TRIM(Project_Cd))=%s AND UPPER(TRIM(Table_Nm))=%s AND UPPER(TRIM(Src_ID))=%s AND UPPER(TRIM(Run_Ty))=%s
                   AND Rpt_Start_Dt_Key=%s AND Rpt_End_Dt_Key=%s
                 ORDER BY Req_Dt_Key DESC, Req_ID DESC""",
-            (cfg.project_cd, cfg.table_nm, cfg.src_id, run_ty, rpt_start, rpt_end)).fetchall()
+            (*map(code, (cfg.project_cd, cfg.table_nm, cfg.src_id, run_ty)), rpt_start, rpt_end)).fetchall()
         if not rows:
             return None, None
         today = self.clock.today(self.settings.business_tz)
@@ -483,7 +483,7 @@ class IngestPipeline:
     def active_override(self, batch: dict, override_ty: str, today) -> Optional[dict]:
         return self.conn.execute(
             """SELECT * FROM GOVT_RGLTRY_BatchOverride
-                WHERE Req_ID=%s AND UPPER(Override_Ty)=%s AND UPPER(Apprvl_Stat)='APPROVED' AND Valid_Thru_Dt_Key >= %s""",
+                WHERE Req_ID=%s AND UPPER(TRIM(Override_Ty))=%s AND UPPER(TRIM(Apprvl_Stat))='APPROVED' AND Valid_Thru_Dt_Key >= %s""",
             (batch["req_id"], override_ty, today)).fetchone()
 
     def _has_data(self, batch: dict) -> bool:
@@ -609,10 +609,10 @@ class IngestPipeline:
     def _end_carry_forward(self, b: dict, load_id: int, now) -> None:
         """A real file replaced an applied carry-forward."""
         row = self.conn.execute("SELECT Ovrd_ID FROM GOVT_RGLTRY_BatchOverride WHERE Req_ID=%s "
-                                "AND UPPER(Override_Ty)='REUSE' AND UPPER(Apprvl_Stat)='APPROVED'", (b["req_id"],)).fetchone()
+                                "AND UPPER(TRIM(Override_Ty))='REUSE' AND UPPER(TRIM(Apprvl_Stat))='APPROVED'", (b["req_id"],)).fetchone()
         self.conn.execute(
             """UPDATE GOVT_RGLTRY_BatchOverride SET Valid_Thru_Dt_Key=%s, LastUpdt_Dtts=%s, LastUpdt_ID=USER
-                WHERE Req_ID=%s AND UPPER(Override_Ty)='REUSE' AND UPPER(Apprvl_Stat)='APPROVED'""",
+                WHERE Req_ID=%s AND UPPER(TRIM(Override_Ty))='REUSE' AND UPPER(TRIM(Apprvl_Stat))='APPROVED'""",
             (db.as_date(b["req_dt_key"]), now, b["req_id"]))
         self.logger.batch_event("CARRY_FORWARD_REMOVED", req_id=b["req_id"], btch_id=b["btch_id"], load_id=load_id,
                                 ovrd_id=row["ovrd_id"] if row else None,
@@ -786,7 +786,7 @@ class SourceLoader:
         if names:
             out = []
             for name in dict.fromkeys(code(n) for n in names):
-                rows = self.conn.execute("SELECT * FROM GOVT_RGLTRY_RequestControl WHERE Btch_ID = %s ORDER BY Req_ID",
+                rows = self.conn.execute("SELECT * FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Btch_ID)) = %s ORDER BY Req_ID",
                                          (code(name),)).fetchall()
                 found = [(b, cfgs[(b["project_cd"], b["table_nm"], b["src_id"])]) for b in rows
                          if (b["project_cd"], b["table_nm"], b["src_id"]) in cfgs

@@ -296,13 +296,13 @@ Nobody updates a status by hand.
 
 **What it shows.** The GRE rules run per exported batch.
 
-- Takes the loads whose rules have not run yet (or ended in error), batch by batch; a table with an export only
-  after its export.
+- Runs the batches EXPORT_LOAD hands on (batch ID and run type of each exported batch), or the batches named by
+  hand; every time, also when their rules already ran (the GRE keeps the earlier results, marked not current).
 - Rule groups come from `GOVT_RGLTRY_RuleBinding`, otherwise from the table and run type.
-- `run_key = Btch_ID`, and the rules see only the batch's rows. Results and exceptions join back to the batch, and a
-  rerun refreshes them.
+- `run_key = Btch_ID`, and the rules see only the batch's and run type's rows (`Btch_ID`, `Run_Ty` always filter,
+  plus the Variable's filters, like the GRE DAG). Results and exceptions join back to the batch.
 - **Results:** `PASSED`; `FAILED` (emailed – a result, not an error, so the task succeeds); no active rules →
-  `SKIPPED`; engine error → `ERROR`, tried again next run, task fails.
+  `SKIPPED`; engine error → `ERROR`, task fails; it runs again the next time the batch is handed on.
 - Runs in the one-slot pool `gre_rules`.
 
 **Why per batch:** a rule failure points at one batch of one table, which is what the business has to fix or

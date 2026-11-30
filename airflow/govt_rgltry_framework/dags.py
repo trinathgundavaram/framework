@@ -40,12 +40,13 @@ STEPS = ("BATCH_CREATION", "FILE_CHECK", "FILE_LOAD", "SOURCE_LOAD", "EXPORT_LOA
 FAIL_ON_PROBLEMS = {"BATCH_CREATION": True, "FILE_CHECK": True, "FILE_LOAD": True, "SOURCE_LOAD": True, "EXPORT_LOAD": True, "FILE_RULES": True, "OVERRIDE_DECISIONS": False,
                     "BATCH_CLOSE": True, "NOTIFY": True}
 SCOPE_KEYS = ("project", "table_group", "run_type", "period", "table", "period_file", "lookback_days", "lookback_weeks",
-              "share", "file", "folder", "batch", "release", "hold", "source")
+              "share", "file", "folder", "batch", "release", "hold", "source", "handoff")
 _GRE_ENV = {"environment": "GRE_ENVIRONMENT", "meta_db": "GRE_META_DB", "log_level": "GRE_LOG_LEVEL",
             "log_dir": "GRE_LOG_DIR", "max_parallel_rules": "GRE_MAX_PARALLEL_RULES",
             "package_dir": "GRE_PACKAGE_DIR", "project_name": "GRE_PROJECT_NAME", "process_name": "GRE_PROCESS_NAME",
-            "batch_column": "GRE_BATCH_COLUMN"}
-_GRE_PARAMS = {"run_params": "GRE_RUN_PARAMS", "text_params": "GRE_TEXT_PARAMS", "extra_filters": "GRE_EXTRA_FILTERS"}
+            "batch_column": "GRE_BATCH_COLUMN", "run_type_column": "GRE_RUN_TYPE_COLUMN"}
+_GRE_PARAMS = {"run_params": "GRE_RUN_PARAMS", "text_params": "GRE_TEXT_PARAMS", "extra_filters": "GRE_EXTRA_FILTERS",
+               "scope_filters": "GRE_SCOPE_FILTERS"}
 _MERGED = ("settings", "gre")
 QUIET_LOGGERS = ("smbprotocol", "smbclient", "spnego")
 
@@ -156,15 +157,49 @@ def chosen_runs(variable: dict, dag_run) -> list:
     return picked or [None]
 
 
+def _merged_ci(objects: list, what: str) -> dict:
+    """JSON objects merged key by key, later ones winning; keys are not case sensitive (the last spelling is kept)."""
+    out, names = {}, {}
+    for obj in objects:
+        if obj in (None, ""):
+            continue
+        if not isinstance(obj, dict):
+            raise ValueError(f"{what} must be a JSON object")
+        for k, v in obj.items():
+            low = str(k).lower()
+            if low in names:
+                del out[names[low]]
+            names[low] = k
+            out[k] = v
+    return out
+
+
+def _filters(layers: tuple, gre: dict) -> dict:
+    """run_params / text_params / extra_filters / scope_filters: gre.<key> of each layer, then <key> at the top of each
+    layer (the top level wins on the same key)."""
+    out = {}
+    for key in FILTER_KEYS:
+        under = _merged_ci([_keys(layer.get("gre")).get(key) if isinstance(layer.get("gre"), dict) else None
+                            for layer in layers], f"gre.{key}")
+        top = _merged_ci([layer.get(key) for layer in layers], key)
+        clash = sorted(k for k in top for u in under if str(u).lower() == str(k).lower() and under[u] != top[k])
+        if clash:
+            logger.warning("%s: %s set both at the top of the Variable and under gre with different values; the top "
+                           "level is used", key, ", ".join(clash))
+        out[key] = _merged_ci([under, top], key)
+    return out
+
+
 def resolve_config(variable_key: str, overrides: dict = None, scope_index: int = None) -> tuple:
     """(configuration, framework settings): the Variable, then one entry of its `runs`, then the trigger's values."""
     variable = _load_variable(variable_key)
     scope = dict(step_scopes(variable)[scope_index]) if scope_index is not None else {}
     overrides = {k: v for k, v in _keys(overrides).items() if v not in (None, "", [])}
     layers = (variable, scope, overrides)
-    merged = {key: {k: v for layer in layers for k, v in (layer.get(key) or {}).items()} for key in _MERGED}
-    config = {k: v for layer in layers for k, v in layer.items() if k not in (*_MERGED, "runs")}
-    config["gre"] = merged["gre"]
+    merged = {key: {k: v for layer in layers for k, v in (_keys(layer.get(key)) if key == "gre" else (layer.get(key) or {})).items()}
+              for key in _MERGED}
+    config = {k: v for layer in layers for k, v in layer.items() if k not in (*_MERGED, "runs", *FILTER_KEYS)}
+    config["gre"] = {**merged["gre"], **_filters(layers, merged["gre"])}
     for key in ("meta_db", TD_CONN_KEY, "load_env"):
         if not config.get(key):
             raise ValueError(f"'{key}' is required in Airflow Variable '{variable_key}'")
@@ -198,7 +233,9 @@ def _connect_environment(config: dict, connection_id: str = None) -> None:
     _set_env("GRE_META_CONNECTION", gre.get("meta_connection") or "teradata")
 
 
-TRIGGER_KEYS = ("settings", "gre", "log_level", "fail_on_problems")
+FILTER_KEYS = ("run_params", "text_params", "extra_filters", "scope_filters")
+TRIGGER_KEYS = ("settings", "gre", "log_level", "fail_on_problems", *FILTER_KEYS)
+HANDOFF = "handoff"
 TRIGGER_FILE_KEYS = ("share", "file", "folder")
 TRIGGER_BLOCKED_SETTINGS = ("RULE_ENGINE", "GRE_ENTRYPOINT", "FILE_STORE", "LOCAL_STORE_ROOT", "METADATA_SCHEMA",
                             "ENVIRONMENT", "ENV_VALUE")
@@ -216,7 +253,8 @@ def _flag(value, default: bool) -> bool:
 def trigger_values(step: str, given: Optional[dict]) -> dict:
     """What a trigger may change for one run: the step's own inputs, settings and log level. The database, the
     connections, the file store, the rules engine and code to load (period_file, RULE_ENGINE) stay the Variable's."""
-    allowed = {*STEP_PARAMS.get(step, ()), *TRIGGER_KEYS, *(TRIGGER_FILE_KEYS if step == "FILE_LOAD" else ())}
+    allowed = {*STEP_PARAMS.get(step, ()), *TRIGGER_KEYS, *(TRIGGER_FILE_KEYS if step == "FILE_LOAD" else ()),
+               *((HANDOFF,) if step in HANDOFF_TO else ())}
     out, ignored = {}, []
     for key, value in _keys(given).items():
         if key not in allowed:
@@ -246,11 +284,14 @@ def run_govt_rgltry_step(step: str, variable_key: str, overrides: dict = None, s
     """Run one framework step. Problems the step reports (exit code 1, e.g. a rejected file) fail the task without a
     retry; a step that could not run (exit code 2) raises RuntimeError, which Airflow retries."""
     step = step.strip().upper()
-    config, settings = resolve_config(variable_key, trigger_values(step, overrides), scope_index)
+    given = trigger_values(step, overrides)
+    config, settings = resolve_config(variable_key, given, scope_index)
     _require_nas_connection(step, config, settings, variable_key)
     _connect_environment(config, connection_id)
 
-    params = {k: config.get(k) for k in SCOPE_KEYS if config.get(k) not in (None, "")}
+    params = {k: config.get(k) for k in SCOPE_KEYS if k != HANDOFF and config.get(k) not in (None, "")}
+    if HANDOFF in given:
+        params[HANDOFF] = given[HANDOFF] if isinstance(given[HANDOFF], str) else json.dumps(given[HANDOFF])
     timeout = int(_minutes(config, "execution_timeout_minutes", STEP_TIMEOUT.get(step, timedelta(hours=1))).total_seconds() // 60)
     try:
         ttl = int(settings.get("LOCK_TTL_MINUTES") or Settings.lock_ttl_minutes)
@@ -340,7 +381,7 @@ STEP_PARAMS = {
     "FILE_LOAD": (*SCOPE, "as_of"),
     "SOURCE_LOAD": (*SCOPE, "batch", "release", "hold", "as_of"),
     "EXPORT_LOAD": (*SCOPE, "batch", "release", "hold", "as_of"),
-    "FILE_RULES": (*SCOPE, "as_of"),
+    "FILE_RULES": (*SCOPE, "batch", "as_of"),
     "OVERRIDE_DECISIONS": (*SCOPE, "as_of"),
     "BATCH_CLOSE": (*SCOPE, "hold", "release", "as_of"),
     "NOTIFY": (*SCOPE, "as_of"),
@@ -348,6 +389,9 @@ STEP_PARAMS = {
 PASSED_ON = (*SCOPE, "as_of")
 # steps whose triggered DAGs still start when the task fails, if the count under this key of its report is above 0
 TRIGGER_ON_PARTIAL = {"FILE_CHECK": "passed"}
+# steps whose triggered DAGs start only when they hand batches on (their batch IDs and run types go in the trigger)
+HANDOFF_FROM = ("EXPORT_LOAD",)
+HANDOFF_TO = ("FILE_RULES",)
 DEFAULT_RETRIES = 1
 _TEXT = ["null", "string"]
 
@@ -394,7 +438,29 @@ def _dag(dag_id: str, dag_config: dict, description: str, params: dict, tag: str
     return DAG(dag_id=dag_id, description=description, default_args=default_args,
                schedule=_schedule(dag_config, tz), catchup=False, max_active_runs=1,
                dagrun_timeout=_minutes(dag_config, "dagrun_timeout_minutes", timedelta(hours=8)), params=params,
-               user_defined_macros={"conf_value": conf_value}, tags=[*_names(dag_config.get("tags")), tag])
+               user_defined_macros={"conf_value": conf_value, "handoff_value": handoff_value}, tags=[*_names(dag_config.get("tags")), tag])
+
+
+def exported_batches(outcomes: list) -> list:
+    """[{batch, run_type}] of the batches a step exported: at least one source EXPORTED and none FAILED."""
+    seen: dict = {}
+    for outcome in outcomes:
+        for item in (outcome or {}).get("batches") or []:
+            entry = seen.setdefault(item.get("batch"), {"run_type": item.get("run_type"), "statuses": set()})
+            entry["statuses"].add(item.get("status"))
+            entry["run_type"] = entry["run_type"] or item.get("run_type")
+    return [{"batch": b, "run_type": e["run_type"]} for b, e in seen.items()
+            if b and "EXPORTED" in e["statuses"] and "FAILED" not in e["statuses"]]
+
+
+def handoff_value(ti, task_ids: list) -> str:
+    """The batches the step's tasks handed on (XCom key handoff), as JSON for the triggered DAG."""
+    found = []
+    for task_id in task_ids:
+        for item in ti.xcom_pull(task_ids=task_id, key=HANDOFF) or []:
+            if item not in found:
+                found.append(item)
+    return json.dumps(found)
 
 
 def _overrides(context, names) -> dict:
@@ -474,10 +540,15 @@ def build_step_dag(dag_id: str, step: str, variable_key: str) -> DAG:
     params = {name: Param(None, type=_TEXT) for name in names}
     dag = _dag(dag_id, dag_config, f"Government Regulatory batch framework - {step}", params, step.title())
 
-    partial = TRIGGER_ON_PARTIAL.get(step)
+    hands_on = step in HANDOFF_FROM
+    partial = "exported" if hands_on else TRIGGER_ON_PARTIAL.get(step)
 
     def _passed(context, outcomes: list, ok: bool) -> None:
-        if partial:
+        if hands_on:
+            batches = exported_batches(outcomes)
+            context["ti"].xcom_push(key=HANDOFF, value=batches)
+            context["ti"].xcom_push(key="partial", value={"ok": ok, "count": len(batches)})
+        elif partial:
             context["ti"].xcom_push(key="partial", value={"ok": ok, "count": sum(int((o or {}).get(partial) or 0)
                                                                                  for o in outcomes)})
 
@@ -533,13 +604,18 @@ def build_step_dag(dag_id: str, step: str, variable_key: str) -> DAG:
         return [context["ti"].xcom_pull(task_ids=t.task_id, key="partial") or {"ok": False, "count": 0} for t in tasks]
 
     def check_partial(**context):
-        """After a failed task: start the triggered DAGs only when the step still passed something (e.g. a file)."""
+        """After a failed task: start the triggered DAGs only when the step still passed something (e.g. a file).
+        A step that hands batches on starts them only when it has batches to hand on, also after a success."""
         found = _found(context)
-        if all(f["ok"] for f in found):
+        if all(f["ok"] for f in found) and not hands_on:
             return
         count = sum(f["count"] for f in found)
         if not count:
-            raise AirflowSkipException(f"{step} failed and no {partial} result; the triggered DAGs do not start")
+            raise AirflowSkipException(f"{step} {'handed on no batch' if hands_on else 'failed and no ' + partial + ' result'}; "
+                                       "the triggered DAGs do not start")
+        if all(f["ok"] for f in found):
+            logger.info("%s handed on %s batch(es): the triggered DAGs start", step, count)
+            return
         logger.warning("%s failed, but %s result(s) are %s: the triggered DAGs start", step, count, partial)
 
     def step_result(**context):
@@ -547,8 +623,11 @@ def build_step_dag(dag_id: str, step: str, variable_key: str) -> DAG:
         if not all(f["ok"] for f in _found(context)):
             raise AirflowFailException(f"{step} failed; see its task log (the ticket and email are already sent)")
 
+    conf = {k: given % k for k in PASSED_ON}
+    if hands_on:
+        conf[HANDOFF] = "{{ handoff_value(ti, %s) }}" % json.dumps([t.task_id for t in tasks])
     triggers = [TriggerDagRunOperator(task_id=f"trigger_{str(target).lower()}", dag=dag, trigger_dag_id=str(target),
-                                      trigger_rule="all_success", conf={k: given % k for k in PASSED_ON}, **wait)
+                                      trigger_rule="all_success", conf=conf, **wait)
                 for target in _names(dag_config.get("trigger_dags"))]
     gate = []
     if partial and triggers:
