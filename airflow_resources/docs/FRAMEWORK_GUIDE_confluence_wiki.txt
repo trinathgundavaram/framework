@@ -781,7 +781,11 @@ Emails every alert not sent yet, one email per alert, then marks it sent. A fail
 
 ----
 h3. 6.10 GOVT_RGLTRY_Lock \(all steps)
-Stops two runs from doing the same work at once. A run removes its locks when it ends. A killed run's lock stays until it expires \(default 240 minutes).
+Stops two runs from doing the same work at once. *A lock lives exactly as long as the run that holds it.* The run holds each lock in a Teradata session of its own, as an open transaction on the lock's row. When the run ends in any way \(finished, failed, aborted, timed out, worker killed), its sessions end and Teradata frees the lock at once. Nothing expires and nobody has to delete anything.
+
+* Another run asks without waiting on Teradata and tries again every second, up to its wait time.
+* A run uses one extra Teradata session for each lock it holds at the same time \(usually 1 to 3).
+* Setting {{LOCK_MODE}} {{TABLE}} brings back the old behaviour: committed rows that expire after {{LOCK_TTL_MINUTES}}.
 
 || Column || Values || What it is for ||
 | {{Lock_Key}} | See list below | What is locked |
@@ -999,7 +1003,7 @@ Each DAG has one Variable \(a JSON object). Put in only what differs from the de
 || Key || Default || Values ||
 | {{retries}} | {{1}} | Times a task with a technical error is retried \(5 minutes later) |
 | {{fail_on_problems}} | {{true}} \(OVERRIDE_DECISIONS {{false}}) | {{false}} = the task succeeds even when the step reports problems |
-| {{execution_timeout_minutes}} | 60 \(BATCH_CREATION, FILE_CHECK), 120 \(FILE_LOAD, SOURCE_LOAD, EXPORT_LOAD, FILE_RULES), 30 \(others) | Set above the longest run. A task killed at the timeout leaves its locks |
+| {{execution_timeout_minutes}} | 60 \(BATCH_CREATION, FILE_CHECK), 120 \(FILE_LOAD, SOURCE_LOAD, EXPORT_LOAD, FILE_RULES), 30 \(others) | Set above the longest run. A task killed at the timeout is rolled back and done again by the next run |
 | {{dagrun_timeout_minutes}} | {{480}} | Minutes |
 | {{log_level}} | {{INFO}} | {{DEBUG}}, {{INFO}}, {{WARNING}}, {{ERROR}} |
 | {{owner}} | {{oss}} | Airflow owner |
@@ -1037,7 +1041,8 @@ h3. Framework settings \({{"settings": \{...\}}})
 | {{FILE_RULES_MODE}} | {{GATE}} | {{GATE}} = a failed rule gives {{FAILED}}. {{ANNOTATE}} = {{PASSED_WITH_WARNINGS}} |
 | {{RELEASE_TIME}} | None | {{HH:MM}}: on the close date, export or pull only from that time |
 | {{LOCK_TIMEOUT_SECONDS}} | {{300}} | Seconds a step waits for a busy batch or export table before that batch fails |
-| {{LOCK_TTL_MINUTES}} | {{240}} | Minutes after which a lock left by a killed run expires \(at least {{execution_timeout_minutes}} + 30) |
+| {{LOCK_MODE}} | {{SESSION}} | {{SESSION}}: a lock goes with the run that holds it. {{TABLE}}: committed lock rows that expire after {{LOCK_TTL_MINUTES}} |
+| {{LOCK_TTL_MINUTES}} | {{240}} | Only with {{LOCK_MODE}} {{TABLE}}: minutes after which a lock left by a killed run expires |
 | {{HEARTBEAT_STALE_MINUTES}} | {{30}} | Minutes after which {{health}} lists a load in progress as stuck |
 | {{NOTIFY_BACKEND}} | {{airflow}} | {{airflow}} \(email through {{smtp_default}}) or {{log}} |
 | {{DEFAULT_NOTIFY_EMAILS}} | {{email_recipient}} | Alert recipients |
@@ -1062,6 +1067,7 @@ Trigger keys override the Variable for that run. The database, the connections a
 {code}
 h3. Scope of a run and what is passed on
 * *Where the scope comes from*, later wins: the DAG's Variable, then the {{runs}} entry, then the trigger. Empty values in a trigger are ignored.
+* *A trigger's scope picks the {{runs}} entries:* entries with a different value are skipped; a scope no entry has fails the run.
 * *What a DAG passes on* to the DAGs it starts: only the trigger's {{project}}, {{table_group}}, {{table}}, {{run_type}}, {{source}} and {{as_of}}. Never the Variable's scope, and never {{batch}}, {{release}}, {{hold}} or {{period}}. EXPORT_LOAD also hands FILE_RULES the batch IDs and run types it exported.
 ** A chain started by hand for one table, run type or source stays on it.
 ** A scheduled run passes nothing on. Each started DAG uses its own Variable's scope. Put the same scope in the next DAG's Variable when it must always stay narrowed.
@@ -1089,7 +1095,15 @@ h3. One DAG at several times \(timed runs)
  "runs": [{"name": "DLY", "run_type": "DLY", "schedule_interval": "0 20 * * *", "settings": {"RELEASE_TIME": "20:00"}},
           {"name": "MNT", "run_type": "MNT", "schedule_interval": "0 6 * * *"}]}
 {code}
-A scheduled run uses the entry for its time. A manual run uses the entries named in {{run}}, or the Variable's own scope, plus what the trigger gives.
+A scheduled run uses the entry for its time. A manual run uses the entries named in {{run}}, otherwise the entries in the trigger's scope, otherwise the Variable's own scope, plus what the trigger gives.
+
+*A trigger's scope picks the {{runs}} entries.* When a manual or triggered run gives {{project}}, {{table_group}}, {{table}}, {{run_type}} or {{source}}, only the entries in that scope run.
+
+* An entry with its own value of that key runs when the values share one. Case does not matter.
+* An entry without that key always runs.
+* With one task per entry, the other tasks are skipped. Skipped is not failed: the triggered DAGs and the success email still go.
+* If no entry is in the trigger's scope, the run fails, e.g. "no runs entry matches the trigger's run_type QTRLY".
+* Example: entries DLY, WKLY and MNTH; a manual run with {{"run_type": "DLY"}} runs only DLY.
 
 h3. FILE_MOVE: copy and move files between folders
 FILE_MOVE is a separate DAG. It uses no batches, no metadata tables and no Teradata. Each job takes the files of a source folder whose names match its patterns and hands each file to its targets in order: copies first, and the job can end with one move.
@@ -1142,8 +1156,8 @@ export FRAMEWORK_METADATA_SCHEMA=HSABC_DEV FRAMEWORK_ENVIRONMENT=DEV
 || Command || What it does ||
 | {{python \-m govt_rgltry_framework.cli validate-config}} | Checks every configuration table |
 | {{python \-m govt_rgltry_framework.cli health \[\-\-project <project>\]}} | Open batches past their close date, stuck loads, rejected counts |
-| {{python \-m govt_rgltry_framework.cli locks}} | Locks held by running or killed steps |
-| {{python \-m govt_rgltry_framework.cli release-lock \-\-key <Lock_Key>}} | Removes a lock left by a run that no longer exists |
+| {{python \-m govt_rgltry_framework.cli locks}} | Every lock row; {{held}} = a running session holds it |
+| {{python \-m govt_rgltry_framework.cli release-lock \-\-key <Lock_Key>}} | Removes a lock row nobody holds; refuses a held one |
 | {{python \-m govt_rgltry_framework.cli close-batch \-\-btch-id <Btch_ID> \-\-closed-by <you> \[\-\-src-id <Src_ID>\]}} | Closes a batch, or one source of it, by hand |
 | {{python \-m govt_rgltry_framework.cli test-connection \-\-source <Src_Conn_Cd> \-\-db-type SQLSERVER}} | Tests an internal source's connection |
 | {{python \-m govt_rgltry_framework.cli show-config}} | Settings in effect and where each came from |
@@ -1347,26 +1361,18 @@ WHERE Btch_ID = '<Btch_ID>' AND Load_Stat = 'FILE_LOADED';
 SELECT Event_Ty, Event_Dtts, Event_Txt FROM HSABC_DEV.GOVT_RGLTRY_RequestFileDetail
 WHERE Btch_ID = '<Btch_ID>' AND Event_Ty LIKE 'FILE_RULES%' ORDER BY Event_Dtts DESC;
 {code}
-*A step waits or says "locked"* \({{LockTimeout}}, {{STAGING_TABLE_BUSY}}, {{STAGING_LOCK_STALE}}). A lock is either held by a run that is still working, or left behind by a run that was killed. A left lock stays until {{Expires_Dtts}}, then the next run replaces it.
+*A step waits or says "locked"* \({{LockTimeout}}, {{STAGING_TABLE_BUSY}}, {{STAGING_LOCK_STALE}}). A lock is always held by a run that is still connected. An aborted or killed run's locks are freed by Teradata when its sessions end, so there is nothing to clean up.
 
-# Look at the lock. The key is in the message.
-{code:sql}
-SELECT Lock_Key, Owner_ID, Acquired_Dtts, Expires_Dtts FROM HSABC_DEV.GOVT_RGLTRY_Lock WHERE Lock_Key = '<Lock_Key>';
-{code}
-No row means it is already free.
-# Compare {{Acquired_Dtts}} with the DAG runs in Airflow. If a run is still running, leave the lock alone.
-# If no run is running, remove the lock, either with {{release-lock \-\-key "<Lock_Key>"}} or in Teradata:
-{code:sql}
-DELETE FROM HSABC_DEV.GOVT_RGLTRY_Lock WHERE Lock_Key = '<Lock_Key>' AND Owner_ID = '<Owner_ID>';
-{code}
-Or do nothing and let it expire.
+# Look at the lock. The key is in the message. {{locks}} from the command line lists every lock with {{held}} \(true = a running session holds it).
+# Held: find its run by {{Acquired_Dtts}} among the running DAG runs. Let it finish, or stop it in Airflow; its locks go when it ends.
+# Not held \(a row left by {{LOCK_MODE}} {{TABLE}}): nothing to do, the next run takes it over. Or remove it with {{release-lock \-\-key "<Lock_Key>"}}, which refuses a held lock.
 # Run the step again.
 
-Never remove a lock whose run is still working. If locks keep being left behind, raise {{execution_timeout_minutes}}.
+Never delete a lock row by hand in Teradata.
 
 *An export takes long, or fails with {{LockTimeout … BTCH:EXPORT …}}.* An export table is locked while one batch and source is exported into it, including a procedure call. Any other export into the same table waits up to {{LOCK_TIMEOUT_SECONDS}}, then fails for that batch and is tried again next run.
 
-# Free a lock left by a killed run \(see above).
+# Check who holds the lock \(see above).
 # Give the scheduled and the ad-hoc EXPORT_LOAD the same pool with 1 slot \(Admin → Pools, e.g. {{cms_universe_export}}).
 # Set the timeout above the longest export, in both export Variables:
 {code:json}
@@ -1481,6 +1487,7 @@ ORDER BY d.Event_Dtts DESC;
 *Locks held now*
 
 {code:sql}
+LOCKING ROW FOR ACCESS
 SELECT Lock_Key, Owner_ID, Acquired_Dtts, Expires_Dtts FROM HSABC_DEV.GOVT_RGLTRY_Lock ORDER BY Acquired_Dtts;
 {code}
 ----
@@ -1504,9 +1511,9 @@ Every configured SQL is written to the task log as it runs: internal source quer
 | Teradata pull fails "Object '…_$ENV_V…' does not exist" | {{$env}} is not replaced inside {{Src_Sql_Txt}} | Name the environment's database in the query |
 | Internal source {{WAITING}} | No rows yet before the close date | Normal. Tried again each run |
 | {{LOAD_INCOMPLETE}}, {{STAGING_TABLE_BUSY}} | Another run is loading into the same staging table | Nothing. The next run loads it. For {{STAGING_LOCK_STALE}} see the lock procedure |
-| {{LockTimeout … REQ:<Req_ID>}} | Another run is on that batch row, or a killed run left the lock | Wait for the next run. For a left lock see the lock procedure |
-| {{EXPORT_LOAD_FAILED}} {{LockTimeout … BTCH:EXPORT …}} | Another export into that table took longer than {{LOCK_TIMEOUT_SECONDS}}, or a killed run left the lock | See "An export takes long". The next run exports the batch again |
-| Later runs say "locked" after a task ran past its timeout | The killed task could not remove its locks | See the lock procedure. Raise {{execution_timeout_minutes}} |
+| {{LockTimeout … REQ:<Req_ID>}} | Another run is on that batch row | Wait for the next run. Who holds it: see the lock procedure |
+| {{EXPORT_LOAD_FAILED}} {{LockTimeout … BTCH:EXPORT …}} | Another export into that table took longer than {{LOCK_TIMEOUT_SECONDS}} | See "An export takes long". The next run exports the batch again |
+| Later runs say "locked" after a task ran past its timeout | Only with {{LOCK_MODE}} {{TABLE}}: the killed task could not remove its locks | See the lock procedure. Raise {{execution_timeout_minutes}} |
 | {{BATCH_CLOSE_DEFERRED_LOCKED}} | Batch was being loaded at the close run | Nothing. The next BATCH_CLOSE closes it |
 | Batch not exported | Not due yet, or held | See {{held}} in the step report. Release or wait |
 | EXPORT_LOAD says {{NO BATCHES TO EXPORT}} | No open batch in the scope, the run type is held, or the scope matches nothing | Check the open batches and the Variable's scope |

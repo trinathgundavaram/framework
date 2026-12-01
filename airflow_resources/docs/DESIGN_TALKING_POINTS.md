@@ -394,7 +394,7 @@ writes it (read only).
 | `GOVT_RGLTRY_FileLoad` | One row per load or pull: file, counts, status, reject reason | `Load_ID` → `Req_ID` |
 | `GOVT_RGLTRY_RequestFileDetail` | The timeline of each batch row | `Req_ID` |
 | `GOVT_RGLTRY_ExceptionsAudit` | Problems and approvals; what NOTIFY emails | event, batch |
-| `GOVT_RGLTRY_Lock` | Work in progress (batch, staging table, event); expires after a crashed run | lock key |
+| `GOVT_RGLTRY_Lock` | Work in progress (batch, staging table, event); held by a session of the run, freed by Teradata however the run ends | lock key |
 
 **How they connect, in one sentence each:**
 
@@ -432,7 +432,7 @@ a Variable lets operations change the routing without touching the load, its met
 - **New project = metadata + Variables + copied DAG shells.** UMCM was set up this way next to CMSUNIV.
 - **Operations:** every SQL the framework runs is logged with its parameters and a runnable copy; every skip,
   deferral and failure is logged with its reason; the step report summarises each run.
-- **Recovery is rerunning.** Steps are safe to repeat, transactions are all-or-nothing, locks expire after a crash.
+- **Recovery is rerunning.** Steps are safe to repeat, transactions are all-or-nothing, locks go with the run that held them.
 - **Audit:** for any batch and source, the tables answer what was expected, what arrived, when, what was rejected
   and why, what was exported, what the rules found, and who approved any exception.
 
@@ -443,7 +443,7 @@ a Variable lets operations change the routing without touching the load, its met
 | What happens if a vendor resends a file? | It replaces the batch's data for that source (delete then insert); the earlier load is marked `RELOADED`. After the close it needs a CORRECTION override |
 | What if a file comes after the close? | Rejected as `FILE_REJECTED_BATCH_CLOSED` until a LATE_ARRIVAL / CORRECTION (or REOPEN) override is approved; then it loads and the batch stays closed |
 | Can two DAGs collide on the same table? | No: batch and staging-table locks; a busy table is `LOAD_INCOMPLETE` and picked up by the next run |
-| What if a worker dies mid-load? | The transaction rolls back; the lock expires; the next run loads the file again |
+| What if a worker dies mid-load? | The transaction rolls back; its lock goes with its Teradata session; the next run loads the file again |
 | How do we know a source never delivered? | BATCH_CLOSE marks it `DATA_NOT_PROVIDED` / `MISSING` and emails `SOURCE_MISSING_AT_CLOSE` |
 | How is a yearly protocol change handled? | New crosswalk rows with the new version from the cutover date and new tables; a template script does it; no code change |
 | Why Teradata FastLoad only sometimes? | It needs CREATE / DROP TABLE rights and a utility slot; `AUTO` uses it for large files and falls back to inserts when it is not allowed |

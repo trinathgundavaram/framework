@@ -175,7 +175,7 @@ default is right (the examples carry only what differs: connections, `load_env`,
 | `email_recipient` | Who gets the DAG's success / failure emails (`success_email`, `fail_email` tasks). Without it the DAG has no email tasks |
 | `snow_assignment_group` | ServiceNow assignment group of the incident opened when a task fails, e.g. `D&AE - EDE Govt Compliance`. No default in the code: without it a failed task logs a warning and opens no incident |
 | `owner`, `tags` | DAG owner (default `oss`) and tags (a list, or one comma-separated string): the project's tag, e.g. `Universe` (CMS Universe), `UMCM`. No default tags; the step's name is always added |
-| `settings` | Framework settings by name, only where they differ from the default. Common: `LOCK_TIMEOUT_SECONDS` (300), `LOCK_TTL_MINUTES` (240); plus the step's own, below (defaults in brackets) |
+| `settings` | Framework settings by name, only where they differ from the default. Common: `LOCK_TIMEOUT_SECONDS` (300), `LOCK_MODE` (`SESSION`; `TABLE` = expiring rows, `LOCK_TTL_MINUTES` 240); plus the step's own, below (defaults in brackets) |
 | `fail_on_problems` | `true` / `false` (also as text, from a trigger form): whether "completed with problems" (exit code 1) fails the task. Default: true, except `OVERRIDE_DECISIONS`. `FILE_LOAD` processes every file first and then fails the task when any file was not loaded (rejected, or a technical failure); the DAGs it triggers are then not started |
 | `runs` | Optional list of scopes: one task per entry, each with its own `project` / `run_type` / `period` / ... (and `settings`, `gre`). Without it the DAG has one task, scoped by the Variable's own keys |
 | `log_level` | `INFO` (default), `DEBUG`, ... |
@@ -217,12 +217,14 @@ works with the entry scheduled at its time, e.g. EXPORT_LOAD for MNT at 06:00 an
 |---|---|
 | Scheduled | The entry (or entries, one after the other) whose `schedule_interval` is the run's time |
 | Manual with `"run": "MNT"` (or `"DLY,MNT"`) | Those entries, plus what the trigger gives (`batch`, `release`, `settings`, ...) |
-| Manual without `run`, or started by another DAG | The Variable's own scope, plus what the trigger gives |
+| Manual or started by another DAG, giving `project` / `table_group` / `table` / `run_type` / `source` | The entries in that scope (an entry without the key always counts); none = the run fails |
+| Manual without `run` or scope | The Variable's own scope, plus what the trigger gives |
 
 A DAG never runs twice at the same time (`max_active_runs` 1): a run that is due, or triggered, while another is
 running waits and starts after it. Different DAGs can run at the same time; the framework's batch and table locks
 keep them off the same batch, staging or export table (the later one waits up to `LOCK_TIMEOUT_SECONDS`). `runs`
-entries without `schedule_interval` work as before: one task each, all in every run.
+entries without `schedule_interval` give one task each, all in every run; when the trigger gives a scope, the tasks of
+entries outside it are skipped (not failed), and a scope no entry has fails the run.
 
 ## DAGs
 
@@ -231,8 +233,8 @@ entries without `schedule_interval` work as before: one task each, all in every 
   run (technical error) is tried once more after 5 minutes (`retries`, default 1); a task whose step reported
   problems fails at once (no retry). Every step is idempotent, so a retry or the next run picks up. DAGs that
   overlap are safe (locks, below): a file or pull whose staging table another run is loading waits up to 30 seconds,
-  then is left for the next run (`LOAD_INCOMPLETE`, `Reject_Rsn_Cd = STAGING_TABLE_BUSY`, no error). A staging lock held for 30 minutes or more (a crashed run's)
-  is reported once (`STAGING_LOCK_STALE`, emailed) with the `release-lock` command that frees it. A file whose move
+  then is left for the next run (`LOAD_INCOMPLETE`, `Reject_Rsn_Cd = STAGING_TABLE_BUSY`, no error). A staging lock held for 30 minutes or more by one run
+  is reported once (`STAGING_LOCK_STALE`, emailed). An aborted or killed run's locks are freed by Teradata when its sessions end. A file whose move
   to `Archive` / `Error` failed is not loaded again: the next runs only try the move (`FILE_MOVE_FAILED`, emailed
   once).
 - **FILE_MOVE DAG** — task `file_move`; with `trigger_dags` also `check_files_handled` (skips the triggers when no
@@ -1305,8 +1307,8 @@ follow the framework's own column names:
 
 | PostgreSQL | Teradata |
 |---|---|
-| Session advisory locks | Rows in `GOVT_RGLTRY_Lock` (insert = acquire, delete = release) |
-| A crashed run's locks vanish with its session | They stay until they expire (`LOCK_TTL_MINUTES`, default 240). `locks` lists them, `release-lock --key` removes one, `health` shows them. Keep the TTL above the longest step. |
+| Session advisory locks | A `GOVT_RGLTRY_Lock` row write-locked by an open transaction on a session of the run (`LOCK_MODE` `SESSION`); other runs ask with `LOCKING ROW FOR WRITE NOWAIT` |
+| A crashed run's locks vanish with its session | The same: its sessions end and Teradata rolls the transactions back. `locks` lists them with `held`. (`LOCK_MODE` `TABLE`: committed rows that expire after `LOCK_TTL_MINUTES`.) |
 | `FOR UPDATE SKIP LOCKED` row claims | Each notification / intake request is claimed with its own lock row |
 | Partial unique indexes (one open override per batch and type; one active file config per source) | Reported by `validate-config` (`OVERRIDE_DUPLICATE`, `FILE_CONFIG_DUPLICATE`); the approval templates refuse a duplicate |
 | `COPY` into staging | Batched parameterised inserts |

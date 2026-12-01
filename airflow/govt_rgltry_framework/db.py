@@ -29,6 +29,8 @@ _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_$#]{0,127}$")
 _ERROR_CODE = re.compile(r"\[Error (\d+)\]")
 _DATABASE_ERROR = re.compile(r"\[Teradata Database\] \[Error (\d+)\].*")
 DUPLICATE_KEY_CODES = {2801, 2803}
+LOCK_BUSY_CODES = {7423, 2631}   # NOWAIT: the row is locked by another session; deadlock
+LOCK_MODES = ("SESSION", "TABLE")
 DATA_ERROR_CODES = {2616, 2617, 2620, 2621, 2665, 2666, 2679, 3520, 3604, 3996, 5317, 6706, 6760, 7454}
 INSERT_CHUNK_ROWS = 2000
 INSERT_CHUNK_BYTES = 500_000
@@ -195,13 +197,14 @@ class Result:
 class Connection:
     """Wraps a teradatasql connection with the small interface the framework uses."""
 
-    def __init__(self, raw, schema: str, lock_ttl_seconds: int = 4 * 3600):
+    def __init__(self, raw, schema: str, lock_ttl_seconds: int = 4 * 3600, lock_opener=None):
         self._raw = raw
         self.schema = schema
         self.lock_ttl_seconds = lock_ttl_seconds
         self.owner_id = uuid.uuid4().hex
         self._depth = 0
         self.closed = False
+        self.lock_sessions = LockSessions(lock_opener, schema, self.owner_id, lock_ttl_seconds) if lock_opener else None
 
     @property
     def in_transaction(self) -> bool:
@@ -354,6 +357,8 @@ class Connection:
     def close(self) -> None:
         if not self.closed:
             self.closed = True
+            if self.lock_sessions:
+                self.lock_sessions.close()
             self._raw.close()
 
     def __enter__(self) -> "Connection":
@@ -418,10 +423,121 @@ def is_location(value: Optional[str]) -> bool:
     return "://" in text or text.startswith(("//", "\\\\"))
 
 
+_ROW_LOCK = "LOCKING ROW FOR WRITE NOWAIT "
+
+
+class LockSessions:
+    """LOCK_MODE SESSION: each lock held is an open transaction on a Teradata session of its own, holding the write
+    lock of the key's GOVT_RGLTRY_Lock row. However the run ends (finished, failed, aborted, killed), its sessions end
+    and Teradata rolls the transactions back: the locks are free and their rows gone, with nothing to expire or delete.
+    Sessions are reused for the next lock; a run uses about as many as it holds locks at once."""
+
+    def __init__(self, opener, schema: str, owner_id: str, ttl_seconds: int):
+        self.opener, self.schema, self.owner_id, self.ttl_seconds = opener, schema, owner_id, ttl_seconds
+        self.idle: list[Connection] = []
+        self.held: dict[str, Connection] = {}
+
+    def _session(self) -> Connection:
+        return self.idle.pop() if self.idle else Connection(self.opener(), self.schema, self.ttl_seconds)
+
+    def _back(self, s: Connection, commit: bool = False) -> None:
+        """End the session's transaction and keep the session for the next lock (closed when it cannot be reused)."""
+        try:
+            s._raw.commit() if commit else s._raw.rollback()
+            s._autocommit(True)
+        except Exception:  # noqa: BLE001
+            self._drop(s)
+            if commit:
+                raise
+            return
+        self.idle.append(s)
+
+    @staticmethod
+    def _drop(s: Connection) -> None:
+        try:
+            s.close()
+        except Exception:  # noqa: BLE001
+            log.debug("closing a lock session", exc_info=True)
+
+    def acquire(self, key: str) -> bool:
+        """Take the lock of `key` without waiting; False when another session holds it."""
+        if key in self.held:
+            return False
+        s = self._session()
+        try:
+            s._autocommit(False)
+            row = s.execute(_ROW_LOCK + "SELECT Lock_Key FROM GOVT_RGLTRY_Lock WHERE Lock_Key = %s", (key,)).fetchone()
+            now = datetime.now(BUSINESS_ZONE)
+            values = (self.owner_id, now, now + timedelta(seconds=self.ttl_seconds), key)
+            if row:
+                s.execute("UPDATE GOVT_RGLTRY_Lock SET Owner_ID=%s, Acquired_Dtts=%s, Expires_Dtts=%s WHERE Lock_Key=%s",
+                          values)
+            else:
+                s.execute("INSERT INTO GOVT_RGLTRY_Lock (Owner_ID, Acquired_Dtts, Expires_Dtts, Lock_Key) "
+                          "VALUES (%s,%s,%s,%s)", values)
+        except Exception as e:  # noqa: BLE001
+            self._back(s)
+            if error_code(e) in LOCK_BUSY_CODES or is_duplicate_key(e):
+                return False
+            raise
+        self.held[key] = s
+        return True
+
+    def release(self, key: str) -> None:
+        """Free the lock: its row is deleted and the transaction ends."""
+        s = self.held.pop(key, None)
+        if s is None:
+            return
+        try:
+            s.execute("DELETE FROM GOVT_RGLTRY_Lock WHERE Lock_Key = %s", (key,))
+            self._back(s, True)
+        except Exception:  # noqa: BLE001
+            log.warning("lock %s: its row could not be deleted; the lock is freed with its session", key)
+            self._drop(s)
+
+    def is_held(self, key: str) -> bool:
+        """Whether some session (of any run) holds the lock of `key` now."""
+        s = self._session()
+        try:
+            s._autocommit(False)
+            s.execute(_ROW_LOCK + "SELECT Lock_Key FROM GOVT_RGLTRY_Lock WHERE Lock_Key = %s", (key,))
+        except Exception as e:  # noqa: BLE001
+            self._back(s)
+            if error_code(e) in LOCK_BUSY_CODES:
+                return True
+            raise
+        self._back(s)
+        return key in self.held
+
+    def remove(self, key: str) -> int:
+        """Delete a lock row nobody holds (left by a run of LOCK_MODE TABLE); LockTimeout when a run holds it."""
+        s = self._session()
+        try:
+            s._autocommit(False)
+            count = s.execute(_ROW_LOCK + "DELETE FROM GOVT_RGLTRY_Lock WHERE Lock_Key = %s", (key,)).rowcount
+        except Exception as e:  # noqa: BLE001
+            self._back(s)
+            if error_code(e) in LOCK_BUSY_CODES:
+                raise LockTimeout(f"lock {key} is held by a run that is still connected; it is freed when that run "
+                                  "ends (stop the task in Airflow)") from None
+            raise
+        self._back(s, True)
+        return count
+
+    def close(self) -> None:
+        for s in [*self.held.values(), *self.idle]:
+            self._drop(s)
+        self.held.clear()
+        self.idle.clear()
+
+
 def try_lock(conn: Connection, key: str) -> bool:
-    """Take the lock row for `key`; False when another process holds it. Expired locks are replaced."""
+    """Take the lock of `key`; False when another process holds it. LOCK_MODE SESSION: held by a Teradata session
+    (LockSessions); TABLE: a committed row, replaced when expired."""
     if conn.in_transaction:
         raise RuntimeError("locks are taken outside a transaction")
+    if conn.lock_sessions:
+        return conn.lock_sessions.acquire(key)
     now = datetime.now(BUSINESS_ZONE)
     conn.execute("DELETE FROM GOVT_RGLTRY_Lock WHERE Lock_Key = %s AND Expires_Dtts < %s", (key, now))
     try:
@@ -438,17 +554,28 @@ def try_lock(conn: Connection, key: str) -> bool:
 def unlock(conn: Connection, key: str) -> None:
     if conn.in_transaction:
         raise RuntimeError("locks are released outside a transaction")
+    if conn.lock_sessions:
+        conn.lock_sessions.release(key)
+        return
     conn.execute("DELETE FROM GOVT_RGLTRY_Lock WHERE Lock_Key = %s AND Owner_ID = %s", (key, conn.owner_id))
 
 
 def held_locks(conn: Connection) -> list[dict]:
-    """Every lock row, oldest first (a crashed run leaves its locks until they expire)."""
-    return conn.execute("SELECT Lock_Key, Owner_ID, Acquired_Dtts, Expires_Dtts FROM GOVT_RGLTRY_Lock "
+    """Every lock row, oldest first. LOCK_MODE SESSION: `held` says whether a running session holds it (a row nobody
+    holds was left by a run of LOCK_MODE TABLE and is taken over by the next run that needs it)."""
+    rows = conn.execute("SELECT Lock_Key, Owner_ID, Acquired_Dtts, Expires_Dtts FROM GOVT_RGLTRY_Lock "
                         "ORDER BY Acquired_Dtts").fetchall()
+    if conn.lock_sessions:
+        for r in rows:
+            r["held"] = conn.lock_sessions.is_held(r["lock_key"])
+    return rows
 
 
 def release_lock(conn: Connection, key: str) -> int:
-    """Operator action: remove a lock left by a run that no longer exists; returns rows removed."""
+    """Operator action: remove a lock row of a run that no longer exists; returns rows removed. LOCK_MODE SESSION:
+    refused (LockTimeout) while a running session holds it."""
+    if conn.lock_sessions:
+        return conn.lock_sessions.remove(key)
     return conn.execute("DELETE FROM GOVT_RGLTRY_Lock WHERE Lock_Key = %s", (key,)).rowcount
 
 
@@ -617,6 +744,7 @@ class Settings:
 
     lock_timeout_seconds: int = 300
     lock_ttl_minutes: int = 240
+    lock_mode: str = "SESSION"
     heartbeat_stale_minutes: int = 30
 
     notify_backend: str = "log"
@@ -665,7 +793,7 @@ class Settings:
         self.metadata_schema = self.resolve_env(self.metadata_schema)
         if not _SCHEMA_IDENT.match(self.metadata_schema or ""):
             raise ConfigError(f"METADATA_SCHEMA {self.metadata_schema!r} is not a valid identifier")
-        for name in ("file_rules_mode", "load_engine"):
+        for name in ("file_rules_mode", "load_engine", "lock_mode"):
             if isinstance(getattr(self, name, None), str):
                 setattr(self, name, getattr(self, name).strip().upper())
         for name in ("notify_backend", "file_store"):
@@ -674,7 +802,7 @@ class Settings:
         if self.rule_engine.strip().lower() in ("gre", "none"):
             self.rule_engine = self.rule_engine.strip().lower()
         for name, allowed in (("file_rules_mode", ("GATE", "ANNOTATE")),
-                              ("load_engine", ("BATCH", "FASTLOAD", "AUTO")),
+                              ("load_engine", ("BATCH", "FASTLOAD", "AUTO")), ("lock_mode", LOCK_MODES),
                               ("notify_backend", ("log", "airflow")), ("file_store", ("nas", "local"))):
             if getattr(self, name) not in allowed:
                 raise ConfigError(f"{name.upper()} must be one of {allowed}, got {getattr(self, name)!r}")
@@ -717,7 +845,8 @@ class Settings:
             raise ConfigError(str(e)) from e
         except Exception as e:  # noqa: BLE001
             raise ConfigError(f"cannot connect to {self.db_target()}: {str(e).strip().splitlines()[0]}") from e
-        return Connection(raw, self.metadata_schema, self.lock_ttl_minutes * 60)
+        opener = (lambda: build_teradata_connection(self.metadata_schema)) if self.lock_mode == "SESSION" else None
+        return Connection(raw, self.metadata_schema, self.lock_ttl_minutes * 60, opener)
 
     def resolve_env(self, text: Optional[str], identifier: bool = True) -> Optional[str]:
         """$env tokens of a configured name -> this environment's value."""

@@ -1,6 +1,6 @@
 # Government Regulatory Batch Framework – Test Cases (Airflow / Teradata)
 
-**Version:** framework 0.3.86. **Environment:** CMSUNIV DEV (`HSABC_DEV`, `CMSUNIV_FILELAND_DEV_T`,
+**Version:** framework 0.3.88. **Environment:** CMSUNIV DEV (`HSABC_DEV`, `CMSUNIV_FILELAND_DEV_T`,
 `CMSUNIV_STAGE_DEV_T`, `CMSUNIV_CORE_DEV_T`, `EXPORT_FEED_DEV_T`, NAS `chs_dms/Dev/OSS_Inbound/External/CMSUNIV`).
 Run types `DLY`, `WKLY`, `MNT`, `IN1`, `CMS`. Replace dates, batch IDs and sources with the ones of your run.
 
@@ -45,7 +45,7 @@ Run types `DLY`, `WKLY`, `MNT`, `IN1`, `CMS`. Replace dates, batch IDs and sourc
 
 | # | Item | How to check |
 |---|---|---|
-| P1 | Framework 0.3.86 and `rules_engine` deployed in the DAGs folder; the 11 CMS Universe DAGs (`GOVT_RGLTRY_CMS_UNIVERSE_*`) visible, no import errors | Airflow UI → DAGs; Browse → DAG import errors empty |
+| P1 | Framework 0.3.88 and `rules_engine` deployed in the DAGs folder; the 11 CMS Universe DAGs (`GOVT_RGLTRY_CMS_UNIVERSE_*`) visible, no import errors | Airflow UI → DAGs; Browse → DAG import errors empty |
 | P2 | Metadata tables from `sql/schema.sql` exist in `HSABC_DEV` (20 tables) | Q12 |
 | P3 | CMSUNIV configuration loaded (`examples/cmsuniv_setup.sql`), run types `DLY` / `WKLY` | `SELECT Run_Ty, Sched_Cd, SLA_Days FROM HSABC_DEV.GOVT_RGLTRY_RunType;` |
 | P4 | Staging and core tables created; feed tables `EXPORT_FEED_DEV_T.SDO_CMSUNIV_*` exist with `Btch_ID` and `Src_Data_Key` | `SHOW TABLE` on a few |
@@ -419,6 +419,15 @@ Trigger BATCH_CLOSE on / after the close date. Check Q1 / Q2 / Q5.
 | AF-11 | LOCK_TTL raised | `execution_timeout_minutes` above `LOCK_TTL_MINUTES` | Log "LOCK_TTL_MINUTES raised" |
 | AF-12 | Locks released | After any run | Q10 has no leftover locks of finished runs |
 | AF-13 | NAS Connection required | Remove `wdc_comp_oper_nas_var` from the FILE_LOAD Variable (DEV), run FILE_LOAD; then the same on FILE_CHECK; put it back | Task fails with `'wdc_comp_oper_nas_var' is required in Airflow Variable '…'`; no file touched; other steps (e.g. SOURCE_LOAD) run without the key |
+| AF-14 | Trigger run type picks the task | EXPORT_LOAD with `runs` DLY / WKLY / MNTH (no `schedule_interval`); trigger `{"run_type":"dly"}` | Task DLY runs; WKLY and MNTH skipped ("runs entry 2 is skipped: its run_type is WKLY, the trigger asked for DLY"); FILE_RULES still triggered; success email |
+| AF-15 | Trigger run type, timed runs | Timed `runs` DLY / WKLY / MNTH; manual trigger `{"run_type":"MNTH"}` without `run` | Log "with runs entry 3"; only MNTH runs, with that entry's `settings` |
+| AF-16 | Run type in no entry | Trigger `{"run_type":"QTRLY"}` on AF-14 and AF-15 | Run fails, no retry: "no runs entry matches the trigger's run_type QTRLY"; no trigger of FILE_RULES |
+| AF-17 | Other scope keys | `runs` `[{"source":"10"},{"source":"11"}]`; trigger `{"source":"10"}`; then `{"source":"10,11"}` | Source 11 task skipped; then both run, each with its own source |
+| AF-18 | Abort frees the locks | Trigger FILE_LOAD with a large file; while it stages, mark the task failed in Airflow; run `locks`; trigger FILE_LOAD again | Within seconds of the abort `locks` shows no `OBJ:` / `REQ:` / `BTCH:STAGE` lock of that run; the new run loads the file (no `STAGING_TABLE_BUSY`, no wait for an expiry) |
+| AF-19 | Lock held by a running run | Start SOURCE_LOAD and, while it pulls, FILE_LOAD for a source on the same staging table; run `locks` | `locks` shows `BTCH:STAGE …` with `held: true`; FILE_LOAD's file is `LOAD_INCOMPLETE` (`STAGING_TABLE_BUSY`) and loaded by the next run |
+| AF-20 | release-lock refuses a held lock | During AF-19: `release-lock --key "BTCH:STAGE <db>.<table>"` | Refused: `lock … is held by a run that is still connected`; nothing deleted |
+| AF-21 | Leftover row is taken over | Insert a lock row by hand (DEV): `INSERT INTO HSABC_DEV.GOVT_RGLTRY_Lock VALUES ('BTCH:STAGE <db>.<table>', 'old', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + INTERVAL '1' DAY);` then run FILE_LOAD | `locks` shows it with `held: false`; FILE_LOAD takes it, loads, and the row is gone afterwards |
+| AF-22 | Worker killed | Kill the worker process (or pod) during an EXPORT_LOAD; check `locks` and DBC.SessionInfoV | The lock is freed when Teradata ends the session (immediately for a closed connection; after the session timeout for a lost machine); the next run exports the batch |
 
 ---
 

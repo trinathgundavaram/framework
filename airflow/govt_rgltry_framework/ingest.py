@@ -442,8 +442,8 @@ class IngestPipeline:
         return True
 
     def _defer(self, load_id: int, busy: str, key: str) -> IngestOutcome:
-        """Another run is loading into the same staging table: no error, the next run picks this up. A lock that has
-        been held for STALE_LOCK (a crashed run's) is reported once: the release-lock command frees it."""
+        """Another run is loading into the same staging table: no error, the next run picks this up. A lock held for
+        STALE_LOCK is reported once."""
         text = f"{busy} is in use by another run; picked up by the next run"
         lock = self.conn.execute("SELECT Owner_ID, Acquired_Dtts FROM GOVT_RGLTRY_Lock WHERE Lock_Key=%s", (key,)).fetchone()
         now = self.clock.now()
@@ -452,7 +452,8 @@ class IngestPipeline:
                               "Error_Txt=%s, LastUpdt_Dtts=%s, LastUpdt_ID=USER WHERE Load_ID=%s", (text, now, load_id))
             if lock and lock["acquired_dtts"] and now - lock["acquired_dtts"] >= STALE_LOCK:
                 detail = (f"{busy} has been locked since {lock['acquired_dtts']} by {lock['owner_id']}; its files and "
-                          f"pulls wait. If that run no longer exists: release-lock --key {key}")
+                          f"pulls wait until that run ends (the locks command shows whether a run still holds it; "
+                          f"a row nobody holds: release-lock --key {key})")
                 if not self.conn.execute("SELECT 1 AS ok FROM GOVT_RGLTRY_ExceptionsAudit WHERE Event_Ty="
                                          "'STAGING_LOCK_STALE' AND Event_Txt=%s", (detail,)).fetchone():
                     self.logger.audit("STAGING_LOCK_STALE", load_id=load_id, description=detail)

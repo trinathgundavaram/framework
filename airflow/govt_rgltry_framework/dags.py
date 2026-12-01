@@ -131,11 +131,48 @@ def timed_runs(config: dict) -> bool:
         return False
 
 
-def chosen_runs(variable: dict, dag_run) -> list:
+def _codes(value) -> list:
+    """A scope value (a list or one comma-separated text) as trimmed upper-case codes."""
+    items = value if isinstance(value, (list, tuple)) else str(value if value is not None else "").split(",")
+    return [str(v).strip().upper() for v in items if str(v).strip()]
+
+
+def entry_scope(entry: dict, overrides: dict) -> tuple:
+    """(the trigger's values for one runs entry, or None when the entry is outside the trigger's scope; why).
+
+    For project / table_group / table / run_type / source set both in the entry and by the trigger, the entry is in
+    scope when they share a value (not case sensitive), and the trigger's value is narrowed to the shared ones."""
+    entry, out = _keys(entry), dict(overrides or {})
+    for key in SCOPE:
+        given, own = _codes(out.get(key)), _codes(entry.get(key))
+        if not given or not own:
+            continue
+        both = [v for v in own if v in given]
+        if not both:
+            return None, f"its {key} is {','.join(own)}, the trigger asked for {','.join(given)}"
+        if both != given:
+            out[key] = ",".join(both)
+    return out, ""
+
+
+def matching_runs(runs: list, overrides: dict) -> list:
+    """The indexes of the runs entries in the trigger's scope; ValueError when the trigger gives a scope that no
+    entry has. All entries when the trigger gives no scope."""
+    if not any(_codes((overrides or {}).get(k)) for k in SCOPE):
+        return list(range(len(runs)))
+    found = [i for i, r in enumerate(runs) if entry_scope(r, overrides)[0] is not None]
+    if not found:
+        asked = ", ".join(f"{k} {','.join(_codes(overrides[k]))}" for k in SCOPE if _codes((overrides or {}).get(k)))
+        raise ValueError(f"no runs entry matches the trigger's {asked}")
+    return found
+
+
+def chosen_runs(variable: dict, dag_run, overrides: dict = None) -> list:
     """The `runs` entries a DAG run of a timed DAG works with (None = the Variable's own scope).
 
     `run` in the trigger's configuration names them (comma separated); otherwise a scheduled run takes the entries
-    whose schedule_interval is its scheduled time, and a manual or triggered run the Variable's own scope.
+    whose schedule_interval is its scheduled time, a manual or triggered run giving a scope (e.g. run_type) the
+    entries in that scope (ValueError when there is none), and one without a scope the Variable's own scope.
     """
     runs = step_scopes(variable)
     names = [n.strip().upper() for n in str(_keys(dag_run.conf).get("run") or "").split(",") if n.strip()]
@@ -146,6 +183,8 @@ def chosen_runs(variable: dict, dag_run) -> list:
             raise ValueError(f"run {unknown[0]} is not a name in runs ({', '.join(n for n in by_name if n) or 'none'})")
         return [by_name[n] for n in names]
     if str(getattr(dag_run.run_type, "value", dag_run.run_type)) != "scheduled":
+        if runs != [{}] and any(_codes((overrides or {}).get(k)) for k in SCOPE):
+            return matching_runs(runs, overrides)
         return [None]
     when = (dag_run.run_after or dag_run.logical_date).astimezone(ZoneInfo(DEFAULT_TIMEZONE)).replace(tzinfo=None)
     picked = [i for i, r in enumerate(runs) if r.get("schedule_interval") and croniter.match(r["schedule_interval"], when)]
@@ -297,7 +336,8 @@ def run_govt_rgltry_step(step: str, variable_key: str, overrides: dict = None, s
         ttl = int(settings.get("LOCK_TTL_MINUTES") or Settings.lock_ttl_minutes)
     except (TypeError, ValueError):
         ttl = None   # the step reports the bad setting
-    if ttl is not None and ttl < timeout + 30:
+    table_locks = str(settings.get("LOCK_MODE") or Settings.lock_mode).strip().upper() == "TABLE"
+    if table_locks and ttl is not None and ttl < timeout + 30:
         settings["LOCK_TTL_MINUTES"] = timeout + 30
         logger.info("LOCK_TTL_MINUTES raised from %s to %s (the task's time limit is %s minutes), so a run cannot "
                     "outlive its locks", ttl, timeout + 30, timeout)
@@ -553,8 +593,20 @@ def build_step_dag(dag_id: str, step: str, variable_key: str) -> DAG:
                                                                                  for o in outcomes)})
 
     def run_step(scope_index: int, **context):
+        overrides = _overrides(context, names)
+        if scope_index is not None:
+            runs = step_scopes(_load_variable(variable_key))
+            try:
+                matching_runs(runs, overrides)
+            except ValueError as e:
+                _passed(context, [], False)
+                raise AirflowFailException(f"{step}: {e}") from None
+            overrides, why = entry_scope(runs[scope_index], overrides)
+            if overrides is None:
+                _passed(context, [], True)
+                raise AirflowSkipException(f"{step}: runs entry {scope_index + 1} is skipped: {why}")
         try:
-            outcome = run_govt_rgltry_step(step, variable_key, overrides=_overrides(context, names), scope_index=scope_index)
+            outcome = run_govt_rgltry_step(step, variable_key, overrides=overrides, scope_index=scope_index)
         except AirflowFailException as e:
             _passed(context, [getattr(e, "outcome", None)], False)
             raise
@@ -565,11 +617,18 @@ def build_step_dag(dag_id: str, step: str, variable_key: str) -> DAG:
         """A timed DAG run: the step once for each entry it works with (see chosen_runs)."""
         overrides = {k: v for k, v in _overrides(context, names).items() if k != "run"}
         outcomes, failed, reported = [], [], []
-        for index in chosen_runs(_load_variable(variable_key), context["dag_run"]):
+        variable = _load_variable(variable_key)
+        try:
+            chosen = chosen_runs(variable, context["dag_run"], overrides)
+        except ValueError as e:
+            _passed(context, [], False)
+            raise AirflowFailException(f"{step}: {e}") from None
+        for index in chosen:
             entry = "the Variable's own scope" if index is None else f"runs entry {index + 1}"
+            given = overrides if index is None else entry_scope(step_scopes(variable)[index], overrides)[0] or overrides
             logger.info("%s with %s", step, entry)
             try:
-                outcomes.append(run_govt_rgltry_step(step, variable_key, overrides=overrides, scope_index=index))
+                outcomes.append(run_govt_rgltry_step(step, variable_key, overrides=given, scope_index=index))
             except Exception as e:  # noqa: BLE001
                 logger.error("%s with %s failed: %s", step, entry, e)
                 failed.append((f"{entry}: {e}", isinstance(e, AirflowFailException)))
@@ -626,11 +685,14 @@ def build_step_dag(dag_id: str, step: str, variable_key: str) -> DAG:
     conf = {k: given % k for k in PASSED_ON}
     if hands_on:
         conf[HANDOFF] = "{{ handoff_value(ti, %s) }}" % json.dumps([t.task_id for t in tasks])
+    gated = bool(partial and _names(dag_config.get("trigger_dags")))
+    # a runs entry outside a trigger's scope is skipped; the triggered DAGs still start after the other entries
     triggers = [TriggerDagRunOperator(task_id=f"trigger_{str(target).lower()}", dag=dag, trigger_dag_id=str(target),
-                                      trigger_rule="all_success", conf=conf, **wait)
+                                      trigger_rule="all_success" if gated else "none_failed_min_one_success", conf=conf,
+                                      **wait)
                 for target in _names(dag_config.get("trigger_dags"))]
     gate = []
-    if partial and triggers:
+    if gated:
         gate = [PythonOperator(task_id=f"check_{partial}", dag=dag, python_callable=check_partial, trigger_rule="all_done")]
         tasks >> gate[0]
     for trigger in triggers:
