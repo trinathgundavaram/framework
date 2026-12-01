@@ -108,6 +108,9 @@ apply to the command line).
    WHEN 'LATE_ARRIVAL_PROMOTED' THEN 'LATE_ARRIVAL_LOADED' WHEN 'CORRECTION_PROMOTED' THEN 'CORRECTION_LOADED' END
    WHERE Event_Ty IN ('FILE_PROMOTED', 'LATE_ARRIVAL_PROMOTED', 'CORRECTION_PROMOTED');`
 5. Load the configuration tables, then run `validate-config` from the command line (below).
+6. Upgrading from 0.3.87 or older: pause the DAGs and let the running DAG runs finish before switching the code
+   (runs of the old code hold their locks as committed rows; the new code treats such a row as busy until its
+   `Expires_Dtts`). Use the same `LOCK_MODE` in every Variable (default `SESSION`); a trigger cannot change it.
 
 Another project (or another cadence) gets its own DAGs: copy each step's DAG file, give the copy its own `dag_id`
 (e.g. `GOVT_RGLTRY_PRJB_FILE_LOAD`) and `variable_key` (e.g. `govt_rgltry_prjb_file_load_config_var`), and
@@ -175,7 +178,7 @@ default is right (the examples carry only what differs: connections, `load_env`,
 | `email_recipient` | Who gets the DAG's success / failure emails (`success_email`, `fail_email` tasks). Without it the DAG has no email tasks |
 | `snow_assignment_group` | ServiceNow assignment group of the incident opened when a task fails, e.g. `D&AE - EDE Govt Compliance`. No default in the code: without it a failed task logs a warning and opens no incident |
 | `owner`, `tags` | DAG owner (default `oss`) and tags (a list, or one comma-separated string): the project's tag, e.g. `Universe` (CMS Universe), `UMCM`. No default tags; the step's name is always added |
-| `settings` | Framework settings by name, only where they differ from the default. Common: `LOCK_TIMEOUT_SECONDS` (300), `LOCK_MODE` (`SESSION`; `TABLE` = expiring rows, `LOCK_TTL_MINUTES` 240); plus the step's own, below (defaults in brackets) |
+| `settings` | Framework settings by name, only where they differ from the default. Common: `LOCK_TIMEOUT_SECONDS` (300), `LOCK_MODE` (`SESSION`; `TABLE` = expiring rows, `LOCK_TTL_MINUTES` 240; the same in every Variable, not taken from a trigger); plus the step's own, below (defaults in brackets) |
 | `fail_on_problems` | `true` / `false` (also as text, from a trigger form): whether "completed with problems" (exit code 1) fails the task. Default: true, except `OVERRIDE_DECISIONS`. `FILE_LOAD` processes every file first and then fails the task when any file was not loaded (rejected, or a technical failure); the DAGs it triggers are then not started |
 | `runs` | Optional list of scopes: one task per entry, each with its own `project` / `run_type` / `period` / ... (and `settings`, `gre`). Without it the DAG has one task, scoped by the Variable's own keys |
 | `log_level` | `INFO` (default), `DEBUG`, ... |
@@ -216,7 +219,7 @@ works with the entry scheduled at its time, e.g. EXPORT_LOAD for MNT at 06:00 an
 | Run | Works with |
 |---|---|
 | Scheduled | The entry (or entries, one after the other) whose `schedule_interval` is the run's time |
-| Manual with `"run": "MNT"` (or `"DLY,MNT"`) | Those entries, plus what the trigger gives (`batch`, `release`, `settings`, ...) |
+| Manual with `"run": "MNT"` (or `"DLY,MNT"`) | Those entries, plus what the trigger gives (`batch`, `release`, `settings`, ...). An entry whose own `run_type` or scope differs from the trigger's fails the task |
 | Manual or started by another DAG, giving `project` / `table_group` / `table` / `run_type` / `source` | The entries in that scope (an entry without the key always counts); none = the run fails |
 | Manual without `run` or scope | The Variable's own scope, plus what the trigger gives |
 
@@ -1130,7 +1133,7 @@ core tables (`TARGET_COLUMN`).
 | `RUN_TYPE`, `VERSION`, `SOURCE_ID` | The batch's run type, the report version the batch was created with (`GOVT_RGLTRY_RequestControl.Rpt_Version`), the batch's `Src_ID` |
 | `FILE_NAME` | The name of the file |
 | `LOAD_TIMESTAMP` | When the file was loaded: a timestamp, or text `YYYY-MM-DD HH:MM:SS` (business time zone) in a character column |
-| `ROW_SEQUENCE` | A running row number, continuing from the highest value in the staging and core tables |
+| `ROW_SEQUENCE` | A running row number, continuing from the highest value in the core table and in every staging table that feeds it (files and internal sources); one load numbers at a time per core table, so IDs never repeat |
 | `CURRENT_FLAG` | Optional, core only: always 1 (the core table holds only the latest load of a batch) |
 | `END_TIMESTAMP` | Optional, core only: always empty |
 | `LOAD_ID`, `REQ_ID`, `PROJECT`, `TABLE`, `RPT_START`, `RPT_END` | The framework's load number, the batch's request ID, project, dataset and report dates |
@@ -1233,7 +1236,9 @@ Codes and values that people type are compared without regard to case, everywher
 - column names in `GOVT_RGLTRY_TargetColumnConfig`, `Check_Field_Nm`, staging / core / export table and database
   names, SQL placeholders (`{BTCH_ID}` = `{btch_id}`), period and schedule codes (`range(week,1,1)`);
 - step and module names, admin commands, period names and the choice settings (`FILE_RULES_MODE`,
-  `NOTIFY_BACKEND`, `RULE_ENGINE`, ...).
+  `NOTIFY_BACKEND`, `RULE_ENGINE`, ...);
+- folders: the inbound folder of a file config, shared folders, FILE_CHECK's inbound folder and FILE_MOVE's source and
+  target folders (`Inbound/CMS` = `inbound/cms`); run types in `hold` / `release` lists.
 
 The framework keeps codes upper case in what it writes (batch rows, `Btch_ID`, audit rows), so
 `odr`, `Odr` and `ODR` are one project. `validate-config` reports `CODE_CASE_DUPLICATE` when two rows of

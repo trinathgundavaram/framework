@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Iterable, Iterator, Mapping, Optional, TYPE_CHECKING
@@ -14,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from govt_rgltry_framework import db
 from govt_rgltry_framework.adapters import basename, dirname, parse_uri
-from govt_rgltry_framework.common import ConfigError, FileRejected, RowCountMismatch, code
+from govt_rgltry_framework.common import ConfigError, FileRejected, LockTimeout, RowCountMismatch, code
 from govt_rgltry_framework.config import CheckOptions, MatchError, trailer_problems
 from govt_rgltry_framework.db import Connection
 
@@ -583,15 +584,68 @@ def sql_values(conn, layout: Layout, ctx: LoadContext) -> dict:
     return out
 
 
-def next_sequence(conn, cfg: "FileConfig", layout: Layout) -> int:
-    """The next value of the ROW_SEQUENCE column: one above the highest in the staging and core tables."""
-    highest = 0
-    for kind, table in (("stage", _table(cfg.stg_schema_nm, cfg.stg_table_nm)),
-                        ("core", _table(cfg.core_schema_nm, cfg.core_table_nm))):
-        col = layout.column("ROW_SEQUENCE", kind)
+class SequenceBusy(LockTimeout):
+    """Another run is numbering rows of the same core table (ROW_SEQUENCE) for longer than the lock wait."""
+
+    def __init__(self, key: str, core: str):
+        super().__init__(f"could not acquire lock {key}")
+        self.key, self.core = key, core
+
+
+def sequence_key(cfg) -> str:
+    """Lock of the ROW_SEQUENCE numbers of a core table, shared by every staging table that feeds it."""
+    return f"ROWSEQ:{cfg.core_schema_nm}.{cfg.core_table_nm}".upper()
+
+
+@contextmanager
+def sequence_lock(conn: Connection, cfg, layout: Layout, settings) -> Iterator[None]:
+    """Hold the core table's ROW_SEQUENCE lock while rows are numbered and staged (nothing when it has no such column)."""
+    if not layout.column("ROW_SEQUENCE", "stage"):
+        yield
+        return
+    key = sequence_key(cfg)
+    deadline = time.monotonic() + (settings.lock_timeout_seconds if settings else 300)
+    while not db.try_lock(conn, key):
+        if time.monotonic() >= deadline:
+            raise SequenceBusy(key, f"{cfg.core_schema_nm}.{cfg.core_table_nm}")
+        time.sleep(1)
+    try:
+        yield
+    finally:
+        db.unlock(conn, key)
+
+
+def sequence_tables(conn, cfg, settings=None) -> list[tuple[str, str]]:
+    """The staging tables whose rows reach cfg's core table: its own and every active file or internal source's."""
+    from govt_rgltry_framework import config as cfgmod
+
+    core = (cfg.core_schema_nm.casefold(), cfg.core_table_nm.casefold())
+    found = {(cfg.stg_schema_nm.casefold(), cfg.stg_table_nm.casefold()): (cfg.stg_schema_nm, cfg.stg_table_nm)}
+    for c in [*cfgmod.active_file_configs(conn, settings), *cfgmod.active_query_configs(conn, settings)]:
+        if (c.core_schema_nm.casefold(), c.core_table_nm.casefold()) == core:
+            found.setdefault((c.stg_schema_nm.casefold(), c.stg_table_nm.casefold()), (c.stg_schema_nm, c.stg_table_nm))
+    return list(found.values())
+
+
+def next_sequence(conn, cfg: "FileConfig", layout: Layout, settings=None) -> int:
+    """The next value of the ROW_SEQUENCE column: one above the highest in the core table and in every staging table
+    that feeds it (a file and an internal source of the same core table never share a number). The caller holds
+    the core table's sequence lock (sequence_lock)."""
+    stage_col, core_col = layout.column("ROW_SEQUENCE", "stage"), layout.column("ROW_SEQUENCE", "core")
+    targets = [(_table(cfg.core_schema_nm, cfg.core_table_nm), core_col.name)] if core_col else []
+    names = {c.name.casefold() for c in (stage_col, core_col) if c}
+    for schema, table in sequence_tables(conn, cfg, settings):
+        if (schema.casefold(), table.casefold()) == (cfg.stg_schema_nm.casefold(), cfg.stg_table_nm.casefold()):
+            if stage_col:
+                targets.append((_table(schema, table), stage_col.name))
+            continue
+        col = next((c.name for c in columns(conn, schema, table) if c.name.casefold() in names), None)
         if col:
-            row = conn.execute(f"SELECT MAX(CAST({db.ident(col.name)} AS BIGINT)) AS m FROM {table}").fetchone()
-            highest = max(highest, int(row["m"] or 0))
+            targets.append((_table(schema, table), col))
+    highest = 0
+    for table, col in targets:
+        row = conn.execute(f"SELECT MAX(CAST({db.ident(col)} AS BIGINT)) AS m FROM {table}").fetchone()
+        highest = max(highest, int(row["m"] or 0))
     return highest + 1
 
 
@@ -643,8 +697,8 @@ def stage(conn: Connection, settings: "Settings", *, file_path: str, cfg: "FileC
     records = read_file(file_path, cfg, len(layout.file_cols), settings, opts)
     insert = f"INSERT INTO {table} ({names}) VALUES ({', '.join(['%s'] * len(cols))})"
     try:
-        with conn.transaction():
-            start = next_sequence(conn, cfg, layout)
+        with sequence_lock(conn, cfg, layout, settings), conn.transaction():
+            start = next_sequence(conn, cfg, layout, settings)
             _clean_stage(conn, table, cfg, layout, ctx)
             count = conn.executemany(insert, layout.stage_rows(records, ctx, start, resolved),
                                      settings.insert_batch_rows, settings.insert_batch_bytes)
@@ -667,8 +721,8 @@ def stage_rows(conn: Connection, settings: "Settings", *, cfg, layout: Layout, c
     insert = f"INSERT INTO {table} ({', '.join(db.ident(c) for c in cols)}) VALUES ({', '.join(['%s'] * len(cols))})"
     resolved = sql_values(conn, layout, ctx)
     try:
-        with conn.transaction():
-            start = next_sequence(conn, cfg, layout)
+        with sequence_lock(conn, cfg, layout, settings), conn.transaction():
+            start = next_sequence(conn, cfg, layout, settings)
             _clean_stage(conn, table, cfg, layout, ctx)
             return conn.executemany(insert, layout.stage_rows(records, ctx, start, resolved),
                                     settings.insert_batch_rows, settings.insert_batch_bytes)
@@ -698,7 +752,7 @@ def _cast(c: Column, value) -> tuple[str, list]:
     return ("CAST(? AS BIGINT)", [value]) if isinstance(value, int) else ("CAST(? AS DECIMAL(38,10))", [value])
 
 
-def stage_query(conn: Connection, *, cfg, layout_for, ctx: LoadContext, sql: str) -> tuple[int, Layout]:
+def stage_query(conn: Connection, *, cfg, layout_for, ctx: LoadContext, sql: str, settings=None) -> tuple[int, Layout]:
     """Same-system source: clear the staging rows and copy the query's rows with one INSERT ... SELECT on Teradata.
 
     `layout_for(names)` = the layout for the query's column names. No row passes through this process; returns
@@ -714,8 +768,8 @@ def stage_query(conn: Connection, *, cfg, layout_for, ctx: LoadContext, sql: str
     resolved = sql_values(conn, layout, ctx)
     position = {stage_col: names[i] for i, stage_col in enumerate(layout.file_cols)}
     table = _table(cfg.stg_schema_nm, cfg.stg_table_nm)
-    with conn.transaction():
-        start = next_sequence(conn, cfg, layout)
+    with sequence_lock(conn, cfg, layout, settings), conn.transaction():
+        start = next_sequence(conn, cfg, layout, settings)
         exprs, head = [], []
         for c in layout.stage:
             value_cd = "BATCH_ID" if c.name == BATCH_COLUMN else layout.mapping.get(c.name)
@@ -752,7 +806,6 @@ def _stage_fastload(conn: Connection, settings: "Settings", cfg: "FileConfig", l
     """
     work = _table(cfg.stg_schema_nm, f"{cfg.stg_table_nm}_W{ctx.load_id}")
     _drop(conn, work)
-    start = next_sequence(conn, cfg, layout)
     try:
         conn.execute(f"CREATE MULTISET TABLE {work} AS (SELECT {names} FROM {table}) WITH NO DATA NO PRIMARY INDEX")
     except Exception as e:  # noqa: BLE001
@@ -760,7 +813,7 @@ def _stage_fastload(conn: Connection, settings: "Settings", cfg: "FileConfig", l
     try:
         try:
             sent = conn.fastload(f"INSERT INTO {work} ({names}) VALUES ({', '.join(['%s'] * width)})",
-                                 layout.stage_rows(records, ctx, start, resolved),
+                                 layout.stage_rows(records, ctx, 1, resolved),
                                  settings.insert_batch_rows, settings.insert_batch_bytes)
         except FileRejected:
             raise
@@ -769,14 +822,25 @@ def _stage_fastload(conn: Connection, settings: "Settings", cfg: "FileConfig", l
                 raise FastLoadUnavailable(sanitize_db_error(db.error_line(e))) from e
             raise FileRejected("FILE_PARSE_ERROR", "value does not fit staging column types: "
                                                    f"{sanitize_db_error(db.error_line(e))}")
-        with conn.transaction():
+        with sequence_lock(conn, cfg, layout, settings), conn.transaction():
+            offset = next_sequence(conn, cfg, layout, settings) - 1
+            picked = ", ".join(_numbered(c, layout, offset) for c in layout.stage)
             _clean_stage(conn, table, cfg, layout, ctx)
-            copied = conn.execute(f"INSERT INTO {table} ({names}) SELECT {names} FROM {work}").rowcount
+            copied = conn.execute(f"INSERT INTO {table} ({names}) SELECT {picked} FROM {work}").rowcount
         if copied != sent:
             raise RowCountMismatch(f"staged {copied} of {sent} rows for load {ctx.load_id}")
         return sent
     finally:
         _drop(conn, work)
+
+
+def _numbered(c: Column, layout: Layout, offset: int) -> str:
+    """A work-table column as copied into staging: the ROW_SEQUENCE numbers (1, 2, ...) moved up by `offset`."""
+    name = db.ident(c.name)
+    if layout.mapping.get(c.name) != "ROW_SEQUENCE":
+        return name
+    number = f"CAST(TRIM({name}) AS BIGINT) + {int(offset)}" if c.text else f"{name} + {int(offset)}"
+    return f"CAST({number} AS VARCHAR(20))" if c.text else number
 
 
 def _drop(conn: Connection, table: str) -> None:
@@ -934,12 +998,9 @@ MESSAGES = {
     "FILE_REJECTED_UNPARSEABLE": "The file name does not follow the agreed naming format.",
     "FILE_REJECTED_AMBIGUOUS_TEMPLATE": "The file name fits more than one file setup, so the file could not be identified.",
     "FILE_REJECTED_INVALID_TOKEN": "The file name has a date or version that is not valid.",
-    "FILE_REJECTED_RUNTY_NOT_CONFIGURED": "The run type in the file name is not set up.",
     "FILE_REJECTED_NO_BATCH": "No request exists for this run type and reporting period.",
     "FILE_REJECTED_BATCH_CLOSED": "The request for this reporting period is already closed.",
-    "FILE_REJECTED_DUPLICATE": "This file was already received and loaded.",
     "FILE_TYPE_NOT_SUPPORTED": "The file type is not supported.",
-    "FILE_ZERO_RECORDS_REJECTED": "The file has no data records.",
     "FILE_COLUMN_COUNT_MISMATCH": "Some records do not have the expected number of columns.",
     "FILE_TRAILER_COUNT_MISMATCH": "The record count in the trailer does not match the records in the file.",
     "FILE_PARSE_ERROR": "The file contains data that is not in the expected format.",

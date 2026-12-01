@@ -360,6 +360,10 @@
 <td>Upper case letters, digits and <code>_</code>. Not case sensitive. Max length: project 30, table 63, source 30, run type 20, version 10</td>
 </tr>
 <tr>
+<td>Folders</td>
+<td>Not case sensitive: <code>Inbound/CMS</code> = <code>inbound/cms</code> (file configs, shared folders, FILE_CHECK, FILE_MOVE)</td>
+</tr>
+<tr>
 <td><code>*</code></td>
 <td>Means "all". Allowed in <code>Table_Nm</code>, <code>Src_ID</code>, <code>Run_Ty</code>, <code>Check_Field_Nm</code> where stated. A specific row wins over a <code>*</code> row</td>
 </tr>
@@ -1622,7 +1626,7 @@
 </tr>
 <tr>
 <td><code>ROW_SEQUENCE</code></td>
-<td>Running row number, continuing from the highest in staging and core</td>
+<td>Running row number, continuing from the highest in the core table and in every staging table that feeds it (files and internal sources). One load numbers at a time per core table, so IDs never repeat</td>
 </tr>
 <tr>
 <td><code>LOAD_ID</code>, <code>REQ_ID</code></td>
@@ -2748,6 +2752,7 @@
 <li>Another run asks without waiting on Teradata and tries again every second, up to its wait time.</li>
 <li>A run uses one extra Teradata session for each lock it holds at the same time (usually 1 to 3).</li>
 <li>Setting <code>LOCK_MODE</code> <code>TABLE</code> brings back the old behaviour: committed rows that expire after <code>LOCK_TTL_MINUTES</code>.</li>
+<li>A row left in <code>TABLE</code> mode is busy until its <code>Expires_Dtts</code>, then the next run takes it over. Use the same <code>LOCK_MODE</code> in every Variable; a trigger cannot change it.</li>
 </ul>
 <table>
 <thead>
@@ -2776,7 +2781,7 @@
 <tr>
 <td><code>Expires_Dtts</code></td>
 <td>Timestamp</td>
-<td>When it can be taken over by another run</td>
+<td><code>TABLE</code> mode: when another run can take it over. <code>SESSION</code> mode: shown only</td>
 </tr>
 </tbody>
 </table>
@@ -2803,6 +2808,11 @@
 <td><code>BTCH:STAGE &lt;db&gt;.&lt;table&gt;</code></td>
 <td>FILE_LOAD, SOURCE_LOAD</td>
 <td>File or pull becomes <code>LOAD_INCOMPLETE</code>, picked up next run</td>
+</tr>
+<tr>
+<td><code>ROWSEQ:&lt;core db&gt;.&lt;core table&gt;</code></td>
+<td>FILE_LOAD, SOURCE_LOAD</td>
+<td>Numbering <code>ROW_SEQUENCE</code> rows for that core table. Waits up to 300 seconds, then the file or pull becomes <code>LOAD_INCOMPLETE</code>, picked up next run</td>
 </tr>
 <tr>
 <td><code>BTCH:EXPORT &lt;db&gt;.&lt;table&gt;</code></td>
@@ -3804,7 +3814,7 @@ WHERE Project_Cd = 'CMSUNIV' AND Table_Nm = 'ODAG3';
 <tr>
 <td><code>LOCK_MODE</code></td>
 <td><code>SESSION</code></td>
-<td><code>SESSION</code>: a lock goes with the run that holds it. <code>TABLE</code>: committed lock rows that expire after <code>LOCK_TTL_MINUTES</code></td>
+<td><code>SESSION</code>: a lock goes with the run that holds it. <code>TABLE</code>: committed lock rows that expire after <code>LOCK_TTL_MINUTES</code>. Use the same value in every Variable; not taken from a trigger</td>
 </tr>
 <tr>
 <td><code>LOCK_TTL_MINUTES</code></td>
@@ -3988,7 +3998,7 @@ WHERE Project_Cd = 'CMSUNIV' AND Table_Nm = 'ODAG3';
  &quot;runs&quot;: [{&quot;name&quot;: &quot;DLY&quot;, &quot;run_type&quot;: &quot;DLY&quot;, &quot;schedule_interval&quot;: &quot;0 20 * * *&quot;, &quot;settings&quot;: {&quot;RELEASE_TIME&quot;: &quot;20:00&quot;}},
           {&quot;name&quot;: &quot;MNT&quot;, &quot;run_type&quot;: &quot;MNT&quot;, &quot;schedule_interval&quot;: &quot;0 6 * * *&quot;}]}
 </code></pre>
-<p>A scheduled run uses the entry for its time. A manual run uses the entries named in <code>run</code>, otherwise the entries in the trigger's scope, otherwise the Variable's own scope, plus what the trigger gives.</p>
+<p>A scheduled run uses the entry for its time. A manual run uses the entries named in <code>run</code>, otherwise the entries in the trigger's scope, otherwise the Variable's own scope, plus what the trigger gives. An entry named in <code>run</code> whose own <code>run_type</code> or scope differs from the trigger's fails the task ("runs entry … does not match the trigger").</p>
 <p><strong>A trigger's scope picks the <code>runs</code> entries.</strong> When a manual or triggered run gives <code>project</code>, <code>table_group</code>, <code>table</code>, <code>run_type</code> or <code>source</code>, only the entries in that scope run.</p>
 <ul>
 <li>An entry with its own value of that key runs when the values share one. Case does not matter.</li>
@@ -4204,12 +4214,12 @@ export FRAMEWORK_METADATA_SCHEMA=HSABC_DEV FRAMEWORK_ENVIRONMENT=DEV
 <li><strong>Derived columns:</strong> at least <code>SOURCE_ID</code>. Usually also <code>RUN_TYPE</code>, <code>VERSION</code>, <code>FILE_NAME</code>, <code>LOAD_TIMESTAMP</code>, <code>ROW_SEQUENCE</code>.</li>
 <li><strong>File checks:</strong> header names, record types or trailer, value checks.</li>
 <li><strong>Optional:</strong> export config, rule bindings, batch calendar.</li>
-<li><strong>Airflow:</strong></li>
-<li>Create the Connections.</li>
-<li>Put the GRE code in <code>&lt;dags&gt;/rules_engine</code> and create the pool <code>gre_rules</code> (1 slot).</li>
-<li>Copy the DAG files with the project's names (e.g. <code>GOVT_RGLTRY_PRJB_*</code>, Variables <code>govt_rgltry_prjb_&lt;step&gt;_config_var</code>) and create their Variables.</li>
-<li>In every Variable set <code>project</code> and the project's tag, and point <code>trigger_dags</code> at the project's own DAGs.</li>
-<li>Keep one NOTIFY without <code>project</code>, for alerts that belong to no project.</li>
+<li><strong>Airflow:</strong>
+   - Create the Connections.
+   - Put the GRE code in <code>&lt;dags&gt;/rules_engine</code> and create the pool <code>gre_rules</code> (1 slot).
+   - Copy the DAG files with the project's names (e.g. <code>GOVT_RGLTRY_PRJB_*</code>, Variables <code>govt_rgltry_prjb_&lt;step&gt;_config_var</code>) and create their Variables.
+   - In every Variable set <code>project</code> and the project's tag, and point <code>trigger_dags</code> at the project's own DAGs.
+   - Keep one NOTIFY without <code>project</code>, for alerts that belong to no project.</li>
 <li><strong>Validate:</strong> run <code>validate-config</code> and fix every ERROR.</li>
 <li><strong>First cycle in DEV:</strong> BATCH_CREATION → test file or source rows → FILE_LOAD / SOURCE_LOAD → EXPORT_LOAD → BATCH_CLOSE → NOTIFY. Then try a bad file, a missing source and a late file.</li>
 <li><strong>Production:</strong> add the same rows to the PROD metadata database. <code>$env</code> makes the database names and paths follow the environment.</li>
@@ -4398,7 +4408,7 @@ WHERE Btch_ID = '&lt;Btch_ID&gt;' AND Event_Ty LIKE 'FILE_RULES%' ORDER BY Event
 <ol>
 <li>Look at the lock. The key is in the message. <code>locks</code> from the command line lists every lock with <code>held</code> (true = a running session holds it).</li>
 <li>Held: find its run by <code>Acquired_Dtts</code> among the running DAG runs. Let it finish, or stop it in Airflow; its locks go when it ends.</li>
-<li>Not held (a row left by <code>LOCK_MODE</code> <code>TABLE</code>): nothing to do, the next run takes it over. Or remove it with <code>release-lock --key "&lt;Lock_Key&gt;"</code>, which refuses a held lock.</li>
+<li>Not held (a row left by <code>LOCK_MODE</code> <code>TABLE</code>): the next run takes it over once its <code>Expires_Dtts</code> has passed. To free it sooner remove it with <code>release-lock --key "&lt;Lock_Key&gt;"</code>, which refuses a held lock.</li>
 <li>Run the step again.</li>
 </ol>
 <p>Never delete a lock row by hand in Teradata.</p>
@@ -4411,9 +4421,9 @@ WHERE Btch_ID = '&lt;Btch_ID&gt;' AND Event_Ty LIKE 'FILE_RULES%' ORDER BY Event
    "pool": "cms_universe_export",
    "execution_timeout_minutes": 300,
    "settings": {"LOCK_TIMEOUT_SECONDS": "3900"}</code></li>
-<li>Make the export cheaper. Every open batch is exported on every run, so a slow procedure runs for every source each time.</li>
-<li>Run the scheduled EXPORT_LOAD less often, or put the slow tables in their own evening <code>runs</code> entry.</li>
-<li>Let the procedure work only on the batch and source it is given (<code>{btch_id}</code>, <code>{src_id}</code>). If it can only work on the whole table, call it once per batch with <code>Exp_Post_Sql_Txt</code>.</li>
+<li>Make the export cheaper. Every open batch is exported on every run, so a slow procedure runs for every source each time.
+   - Run the scheduled EXPORT_LOAD less often, or put the slow tables in their own evening <code>runs</code> entry.
+   - Let the procedure work only on the batch and source it is given (<code>{btch_id}</code>, <code>{src_id}</code>). If it can only work on the whole table, call it once per batch with <code>Exp_Post_Sql_Txt</code>.</li>
 <li>Optionally add <code>"hold": ["CMS"]</code> to the scheduled EXPORT_LOAD.</li>
 </ol>
 <p><strong>Change a version.</strong>
@@ -4617,8 +4627,13 @@ SELECT Lock_Key, Owner_ID, Acquired_Dtts, Expires_Dtts FROM HSABC_DEV.GOVT_RGLTR
 </tr>
 <tr>
 <td><code>LOAD_INCOMPLETE</code>, <code>STAGING_TABLE_BUSY</code></td>
-<td>Another run is loading into the same staging table</td>
+<td>Another run is loading into the same staging table, or ("the ROW_SEQUENCE numbers of core table …") another load is numbering rows of the same core table</td>
 <td>Nothing. The next run loads it. For <code>STAGING_LOCK_STALE</code> see the lock procedure</td>
+</tr>
+<tr>
+<td>Manual run fails "runs entry … does not match the trigger"</td>
+<td>The entry named in <code>run</code> has its own run type or scope, different from the trigger's</td>
+<td>Name the right entry, or leave out <code>run</code></td>
 </tr>
 <tr>
 <td><code>LockTimeout … REQ:&lt;Req_ID&gt;</code></td>

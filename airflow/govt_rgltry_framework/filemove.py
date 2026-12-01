@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
 from govt_rgltry_framework import db
-from govt_rgltry_framework.adapters import FileStore, basename, build_file_store, dirname, parse_uri
+from govt_rgltry_framework.adapters import FileStore, basename, build_file_store, dirname, parse_uri, same_location
 from govt_rgltry_framework.common import ConfigError
 from govt_rgltry_framework.db import Settings
 
@@ -100,7 +100,7 @@ def parse_jobs(raw: Any, settings: Settings) -> list:
             on_exists = str(t.get("on_exists") or "fail").strip().lower()
             if on_exists not in ON_EXISTS:
                 raise ConfigError(f"job {name}: target {k} 'on_exists' must be fail, rename or overwrite")
-            if (t_share, t_path) == (share, path):
+            if same_location((t_share, t_path), (share, path)):
                 raise ConfigError(f"job {name}: target {k} is the source folder")
             if action == "move" and k != len(raw_targets):
                 raise ConfigError(f"job {name}: only the last target can be a move (target {k} is a move)")

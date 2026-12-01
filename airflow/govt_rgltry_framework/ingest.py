@@ -14,7 +14,8 @@ from functools import partial
 from typing import Optional
 
 from govt_rgltry_framework import config as cfgmod, db
-from govt_rgltry_framework.adapters import FileInfo, FileStore, basename, dirname, parse_uri, sha256_file
+from govt_rgltry_framework.adapters import (FileInfo, FileStore, basename, dirname, distinct_locations, location_key, parse_uri,
+    same_location, sha256_file)
 from govt_rgltry_framework.audit import EventLogger
 from govt_rgltry_framework.batches import Releases, REOPENED_AWAITING_DATA, get_batch, has_data, current_load
 from govt_rgltry_framework.common import (DATA_NOT_PROVIDED, REQUEST_COMPLETE, SOURCE_DATA_READY, SOURCE_DATA_READY_NO_DATA, Clock,
@@ -22,7 +23,7 @@ from govt_rgltry_framework.common import (DATA_NOT_PROVIDED, REQUEST_COMPLETE, S
 from govt_rgltry_framework.config import FileConfig, MatchError, MatchResult, QueryConfig, Scope, TemplateMatcher, check_options
 from govt_rgltry_framework.db import Connection, Settings, source_connection
 from govt_rgltry_framework.filecheck import check_content, error_rows, file_columns
-from govt_rgltry_framework.load import (ColumnMapping, LoadContext, PLACEHOLDER, QUERY_PREFIX, build_layout, check_core_types, column_mapping,
+from govt_rgltry_framework.load import (ColumnMapping, LoadContext, PLACEHOLDER, QUERY_PREFIX, SequenceBusy, build_layout, check_core_types, column_mapping,
     columns, file_details,
     file_layout, raw_line, sanitize_db_error, sql_body, stage, stage_query, stage_rows, swap, write_error_log,
     write_reports)
@@ -220,8 +221,8 @@ class IngestPipeline:
         """(the scope's inbound locations, the ones file configs outside the scope also use, the scope's templates)."""
         cfgs = cfgmod.active_file_configs(self.conn, self.settings)
         mine = [c for c in cfgs if scope.covers(c.project_cd, c.table_nm, src_id=c.src_id)]
-        locations = sorted({parse_uri(c.src_file_path) for c in mine})
-        shared = {parse_uri(c.src_file_path) for c in cfgs if c not in mine} & set(locations)
+        locations = distinct_locations(parse_uri(c.src_file_path) for c in mine)
+        shared = {location_key(parse_uri(c.src_file_path)) for c in cfgs if c not in mine} & {location_key(l) for l in locations}
         return locations, shared, TemplateMatcher(mine)
 
     @staticmethod
@@ -230,7 +231,7 @@ class IngestPipeline:
         one of the scope's templates; with a run type, its name must carry that run type. Other files stay in place."""
         if own is None:
             return ""
-        if location in shared and not own.candidates(name):
+        if location_key(location) in shared and not own.candidates(name):
             return (f"the folder is also the inbound folder of other file configs and the name fits no file name "
                     f"template of {scope.label()}")
         if scope.run_ty:
@@ -299,7 +300,7 @@ class IngestPipeline:
         the ones whose crosswalk has the file's run type, and when that still leaves several, the one with a batch for
         the file's report dates."""
         if location:
-            here = [r for r in found if parse_uri(r.cfg.src_file_path) == location]
+            here = [r for r in found if same_location(parse_uri(r.cfg.src_file_path), location)]
             if len(here) == 1:
                 return here, f"only {_where(here)} has {location[0]}/{location[1]} as its inbound folder"
             found = here or found
@@ -323,7 +324,7 @@ class IngestPipeline:
         no project can take is rejected as before)."""
         if mine is None or others is None:
             return None
-        theirs = [r for r in others.readings(name) if parse_uri(r.cfg.src_file_path) == location]
+        theirs = [r for r in others.readings(name) if same_location(parse_uri(r.cfg.src_file_path), location)]
         if not theirs:
             return None
         try:
@@ -342,7 +343,7 @@ class IngestPipeline:
 
     def _configured_locations(self) -> list[tuple[str, str]]:
         """The distinct (share, folder) inbound locations of every active file config."""
-        return sorted({parse_uri(c.src_file_path) for c in cfgmod.active_file_configs(self.conn, self.settings)})
+        return distinct_locations(parse_uri(c.src_file_path) for c in cfgmod.active_file_configs(self.conn, self.settings))
 
     def health(self, project_cd: Optional[str] = None) -> dict[str, list[dict]]:
         """Loads stuck mid-pipeline, and current reject counts by reason (design §15.3); of one project's file configs
@@ -402,8 +403,7 @@ class IngestPipeline:
         except MatchError as e:
             return self._reject_file(load_id, info, e.event_ty, str(e), e.cfg)
         cfg = m.cfg
-        share, folder = parse_uri(cfg.src_file_path)
-        if info.share != share or dirname(info.path) != folder:
+        if not same_location((info.share, dirname(info.path)), parse_uri(cfg.src_file_path)):
             return self._reject_file(load_id, info, "FILE_REJECTED_UNPARSEABLE",
                                     f"{name} matched Cfg_ID {cfg.cfg_id} but is not in its inbound location", cfg)
         run_ty = code(m.run_ty)
@@ -442,8 +442,8 @@ class IngestPipeline:
         return True
 
     def _defer(self, load_id: int, busy: str, key: str) -> IngestOutcome:
-        """Another run is loading into the same staging table: no error, the next run picks this up. A lock held for
-        STALE_LOCK is reported once."""
+        """Another run is loading into the same staging table (or numbering rows of the same core table): no error,
+        the next run picks this up. A lock held for STALE_LOCK is reported once."""
         text = f"{busy} is in use by another run; picked up by the next run"
         lock = self.conn.execute("SELECT Owner_ID, Acquired_Dtts FROM GOVT_RGLTRY_Lock WHERE Lock_Key=%s", (key,)).fetchone()
         now = self.clock.now()
@@ -531,6 +531,8 @@ class IngestPipeline:
                                          opts=opts)
             except FileRejected as e:
                 return self._reject_file(load_id, info, e.event_ty, str(e), cfg, batch, local_path=path)
+            except SequenceBusy as e:
+                return self._defer(load_id, f"the ROW_SEQUENCE numbers of core table {e.core}", e.key)
         log.info("FILE_LOAD | %s | load %s | %s data row(s) staged into %s.%s with %s", basename(info.path), load_id,
                  staged_rows, cfg.stg_schema_nm, cfg.stg_table_nm, how)
         try:
@@ -789,8 +791,7 @@ class SourceLoader:
             for name in dict.fromkeys(code(n) for n in names):
                 rows = self.conn.execute("SELECT * FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Btch_ID)) = %s ORDER BY Req_ID",
                                          (code(name),)).fetchall()
-                found = [(b, cfgs[(b["project_cd"], b["table_nm"], b["src_id"])]) for b in rows
-                         if (b["project_cd"], b["table_nm"], b["src_id"]) in cfgs
+                found = [(b, cfgs[_key(b)]) for b in rows if _key(b) in cfgs
                          and scope.covers(b["project_cd"], b["table_nm"], b["run_ty"], b["src_id"])]
                 if not rows:
                     log.warning("SOURCE_LOAD | %s | not run: no such batch", name)
@@ -809,8 +810,7 @@ class SourceLoader:
                    AND (c.Req_Stat IN ('REQUEST_CREATED', 'SOURCE_DATA_READY_NO_DATA') OR {REOPENED_AWAITING_DATA})
                    AND c.Req_Dt_Key <= %s{where}
                  ORDER BY c.Req_ID""", [self.clock.today(self.settings.business_tz), *params]).fetchall()
-        return [(b, cfgs[(b["project_cd"], b["table_nm"], b["src_id"])]) for b in rows
-                if (b["project_cd"], b["table_nm"], b["src_id"]) in cfgs]
+        return [(b, cfgs[_key(b)]) for b in rows if _key(b) in cfgs]
 
     def _held(self, todo: list, summary, release: bool, named: bool) -> list:
         """The batches that may be pulled now; named batches always are."""
@@ -837,6 +837,9 @@ class SourceLoader:
         path = f"{q.project_cd}/{q.table_nm}/{q.src_id}/{batch['btch_id']}"
         key = db.file_hash(share, path, f"{now.isoformat()}#{uuid.uuid4().hex}")
         with self.conn.transaction():
+            self.conn.execute("""UPDATE GOVT_RGLTRY_FileLoad SET Load_Stat='RELOADED', LastUpdt_Dtts=%s, LastUpdt_ID=USER
+                                  WHERE File_Share=%s AND File_Path=%s AND Load_Stat='LOAD_INCOMPLETE'""",
+                              (now, share, path))
             self.conn.execute(
                 """INSERT INTO GOVT_RGLTRY_FileLoad (File_Hash, File_Share, File_Path, File_Version, File_Size_Byte,
                                                   Load_Stat, Rules_Stat, Load_Dtts, LastUpdt_Dtts)
@@ -895,11 +898,13 @@ class SourceLoader:
         try:
             if q.same_system:
                 rows, layout = stage_query(self.conn, cfg=q, layout_for=lambda names: self._layout_for(q, opts, names),
-                                           ctx=ctx, sql=q.sql)
+                                           ctx=ctx, sql=q.sql, settings=self.settings)
             else:
                 rows, layout = self._stage_from_source(q, opts, ctx)
         except FileRejected as e:
             return self._reject(load_id, b, q, e.event_ty, str(e), ref)
+        except SequenceBusy as e:
+            return self.pipeline._defer(load_id, f"the ROW_SEQUENCE numbers of core table {e.core}", e.key)
         log.info("SOURCE_LOAD | %s | load %s | %s row(s) %s into %s.%s", b["btch_id"], load_id, rows,
                  "copied on Teradata" if q.same_system else f"read from {q.conn_cd}", q.stg_schema_nm, q.stg_table_nm)
         due = self._due(b)
@@ -983,6 +988,11 @@ class SourceLoader:
                               table_nm=q.table_nm, src_id=q.src_id, run_ty=b["run_ty"], req_id=b["req_id"],
                               btch_id=b["btch_id"])
         return IngestOutcome(load_id, "REJECTED", event_ty=event_ty, message=message, req_id=b["req_id"])
+
+
+def _key(b: dict) -> tuple:
+    """A batch row's (project, table, source), as the source configs are keyed."""
+    return code(b["project_cd"]), code(b["table_nm"]), code(b["src_id"])
 
 
 def _plain(value):

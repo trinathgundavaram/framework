@@ -24,7 +24,7 @@ the Connections (`DEV`, `comp_oper_creds`, `SQL_CHS`, `SQL_AZ`, `SQL_SNPCC`, `sm
 | 7 | BATCH_CLOSE the next day | With data `REQUEST_COMPLETE`; without `DATA_NOT_PROVIDED` + `SOURCE_MISSING_AT_CLOSE` email |
 | 8 | `LATE_ARRIVAL` on a closed batch whose source sent an empty file; `REUSE` on an open one | Late file loaded, batch `REQUEST_COMPLETE`; carry-forward applied, empty load superseded |
 | 9 | A file whose move to `Archive/` fails (remove delete rights on the folder) and the next run | Loaded once, `FILE_MOVE_FAILED` emailed once, the next runs only retry the move |
-| 10 | FILE_LOAD while SOURCE_LOAD holds the same staging table; a lock left by a killed task | Deferred (no error); after 30 minutes `STAGING_LOCK_STALE` emailed with `release-lock` |
+| 10 | FILE_LOAD while SOURCE_LOAD holds the same staging table; a run killed while holding it | Deferred (no error); held 30 minutes or more: `STAGING_LOCK_STALE` emailed; the killed run's lock is gone as soon as its Teradata sessions end (`LOCK_MODE` `SESSION`) |
 | 11 | A Teradata logon failure (wrong password in the Connection) | Task retried once after 5 minutes, then fails with the incident |
 | 12 | NOTIFY | One email per open audit event through `smtp_default` |
 | 14 | EXPORT_LOAD of ODAG + CDAG, then FILE_RULES (pool `gre_rules`, triggerer running) | EXPORT_LOAD waits; one GRE run per exported batch, `run_key` = batch ID, only that batch's rows (`Btch_ID` filter); results `PASSED` / `FAILED` on the loads; rule SQL in the log |

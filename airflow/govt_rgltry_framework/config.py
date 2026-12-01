@@ -99,7 +99,6 @@ class FileConfig:
     delmtr_cd: Optional[str]
     has_header: bool
     has_trailer: bool
-    allow_zero_records: bool
     src_file_path: str
     stg_schema_nm: str
     stg_table_nm: str
@@ -124,7 +123,7 @@ class FileConfig:
         name = settings.resolve_env if settings else (lambda text, identifier=True: text)
         return cls(r["cfg_id"], code(r["project_cd"]), code(r["table_nm"]), code(r["src_id"]), r["src_file_nm_tmplt"],
                    r["delmtr_cd"],
-                   r["src_file_has_hdr_ind"] == 1, r["src_file_has_trlr_ind"] == 1, r["allow_zero_rcd_ind"] == 1,
+                   r["src_file_has_hdr_ind"] == 1, r["src_file_has_trlr_ind"] == 1,
                    name(r["src_file_path"], False),
                    name(r["stg_schema_nm"]), r["stg_table_nm"], name(r["core_schema_nm"]), r["core_table_nm"],
                    r["active_ind"] == 1,

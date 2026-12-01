@@ -555,7 +555,7 @@ class IntakeProcessor:
         params: list = [summary.run_date, summary.run_date]
         for col, val in (("Project_Cd", project_cd), ("Run_Ty", run_ty)):
             if val is not None:
-                where.append(f"UPPER({col}) = %s")
+                where.append(f"UPPER(TRIM({col})) = %s")
                 params.append(code(val))
         if tables is not None:
             marks, names = db.in_list(tables or ("",))
@@ -726,7 +726,7 @@ class Releases:
         self.now_hhmm = clock.now().astimezone(ZoneInfo(settings.business_tz)).strftime("%H:%M")
         self.release_time = release_time(settings.release_time)
         self.run_types = cfgmod.run_types(conn)
-        self.on_hold = set(hold)
+        self.on_hold = {code(h) for h in hold}
         self.logger = EventLogger(conn, clock)
 
     def hold(self, b: dict, done: set, due: bool = True) -> Optional[str]:
@@ -735,9 +735,9 @@ class Releases:
         lets BATCH_CLOSE close them."""
         if b["req_id"] in done:
             return None
-        if b["run_ty"] in self.on_hold:
+        if code(b["run_ty"]) in self.on_hold:
             return f"on hold: run type {b['run_ty']} is held by this run's hold input"
-        rt = self.run_types.get(b["run_ty"])
+        rt = self.run_types.get(code(b["run_ty"]))
         if rt is None:
             return None
         if not due:
@@ -761,7 +761,7 @@ class Releases:
 
     def unreleased_adhoc(self, batches: list[dict]) -> list[dict]:
         """The batches of ad hoc run types not released yet (a release lets BATCH_CLOSE close them)."""
-        adhoc = [b for b in batches if (rt := self.run_types.get(b["run_ty"])) is not None
+        adhoc = [b for b in batches if (rt := self.run_types.get(code(b["run_ty"]))) is not None
                  and rt.run_category_cd != SCHEDULED]
         done = released(self.conn, (b["req_id"] for b in adhoc)) if adhoc else set()
         return [{**b, "hold": f"run type {b['run_ty']} is ad hoc"} for b in adhoc if b["req_id"] not in done]
@@ -835,7 +835,7 @@ class DecisionProcessor:
         ctx = dict(ovrd_id=o["ovrd_id"], req_id=b["req_id"], btch_id=b["btch_id"],
                    project_cd=b["project_cd"], table_nm=b["table_nm"], src_id=b["src_id"], run_ty=b["run_ty"])
         src = self._reuse_source(o, b)
-        problem = self._reuse_problem(o, b, src, run_types.get(b["run_ty"]))
+        problem = self._reuse_problem(o, b, src, run_types.get(code(b["run_ty"])))
         if problem:
             if not self.conn.execute(
                     "SELECT 1 AS ok FROM GOVT_RGLTRY_ExceptionsAudit WHERE Ovrd_ID=%s "
@@ -1060,9 +1060,10 @@ class BatchCloser:
         if release:
             s.released = self._release(scope)
         rows = self._open_past_hold(scope, sweep=True)
-        done = released(self.conn, [b["req_id"] for b in rows if b["run_ty"] in hold]) if hold else set()
+        hold = {code(h) for h in hold}
+        done = released(self.conn, [b["req_id"] for b in rows if code(b["run_ty"]) in hold]) if hold else set()
         for b in rows:
-            if b["run_ty"] in hold and b["req_id"] not in done:
+            if code(b["run_ty"]) in hold and b["req_id"] not in done:
                 log.info("BATCH_CLOSE | %s source %s | not closed: run type %s is held by this run's hold input",
                          b["btch_id"], b["src_id"], b["run_ty"])
                 s.on_hold.append(b["btch_id"])

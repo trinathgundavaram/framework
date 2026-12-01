@@ -430,7 +430,8 @@ class LockSessions:
     """LOCK_MODE SESSION: each lock held is an open transaction on a Teradata session of its own, holding the write
     lock of the key's GOVT_RGLTRY_Lock row. However the run ends (finished, failed, aborted, killed), its sessions end
     and Teradata rolls the transactions back: the locks are free and their rows gone, with nothing to expire or delete.
-    Sessions are reused for the next lock; a run uses about as many as it holds locks at once."""
+    Sessions are reused for the next lock; a run uses about as many as it holds locks at once. A committed row (left
+    by LOCK_MODE TABLE) is busy until its Expires_Dtts, then taken over."""
 
     def __init__(self, opener, schema: str, owner_id: str, ttl_seconds: int):
         self.opener, self.schema, self.owner_id, self.ttl_seconds = opener, schema, owner_id, ttl_seconds
@@ -466,9 +467,13 @@ class LockSessions:
         s = self._session()
         try:
             s._autocommit(False)
-            row = s.execute(_ROW_LOCK + "SELECT Lock_Key FROM GOVT_RGLTRY_Lock WHERE Lock_Key = %s", (key,)).fetchone()
+            row = s.execute(_ROW_LOCK + "SELECT Lock_Key, Expires_Dtts FROM GOVT_RGLTRY_Lock WHERE Lock_Key = %s",
+                            (key,)).fetchone()
             now = datetime.now(BUSINESS_ZONE)
             values = (self.owner_id, now, now + timedelta(seconds=self.ttl_seconds), key)
+            if row and row["expires_dtts"] is not None and row["expires_dtts"] >= now:
+                self._back(s)   # a committed row (LOCK_MODE TABLE) of a run that may still be working
+                return False
             if row:
                 s.execute("UPDATE GOVT_RGLTRY_Lock SET Owner_ID=%s, Acquired_Dtts=%s, Expires_Dtts=%s WHERE Lock_Key=%s",
                           values)
@@ -562,7 +567,7 @@ def unlock(conn: Connection, key: str) -> None:
 
 def held_locks(conn: Connection) -> list[dict]:
     """Every lock row, oldest first. LOCK_MODE SESSION: `held` says whether a running session holds it (a row nobody
-    holds was left by a run of LOCK_MODE TABLE and is taken over by the next run that needs it)."""
+    holds was written by LOCK_MODE TABLE: busy until Expires_Dtts, then taken over by the next run that needs it)."""
     rows = conn.execute("SELECT Lock_Key, Owner_ID, Acquired_Dtts, Expires_Dtts FROM GOVT_RGLTRY_Lock "
                         "ORDER BY Acquired_Dtts").fetchall()
     if conn.lock_sessions:

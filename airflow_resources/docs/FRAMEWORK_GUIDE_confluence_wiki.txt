@@ -170,6 +170,7 @@ h2. 4. Life of a batch
 h2. 5. Common rules for all tables
 || Item || Rule ||
 | Codes | Upper case letters, digits and {{\_}}. Not case sensitive. Max length: project 30, table 63, source 30, run type 20, version 10 |
+| Folders | Not case sensitive: {{Inbound/CMS}} = {{inbound/cms}} \(file configs, shared folders, FILE_CHECK, FILE_MOVE) |
 | {{\*}} | Means "all". Allowed in {{Table_Nm}}, {{Src_ID}}, {{Run_Ty}}, {{Check_Field_Nm}} where stated. A specific row wins over a {{\*}} row |
 | {{Active_Ind}} | {{1}} = in use, {{0}} = switched off. Rows are switched off, not deleted |
 | Lists | Comma separated, no spaces. Example: {{DLY,WKLY,MNT}} |
@@ -472,7 +473,7 @@ Columns of the staging and core tables that the framework fills. Every other sta
 | {{FILE_NAME}} | The file name. For pulls: {{PROJECT_TABLE_SOURCE_YYYYMMDDHHMISS}} |
 | {{LOAD_TIMESTAMP}} | Load date and time. Same value on every row of one load |
 | {{LOAD_DATE}} | Load date |
-| {{ROW_SEQUENCE}} | Running row number, continuing from the highest in staging and core |
+| {{ROW_SEQUENCE}} | Running row number, continuing from the highest in the core table and in every staging table that feeds it \(files and internal sources). One load numbers at a time per core table, so IDs never repeat |
 | {{LOAD_ID}}, {{REQ_ID}} | The load number, the batch row number |
 | {{PROJECT}}, {{TABLE}} | Project and table codes |
 | {{RPT_START}}, {{RPT_END}} | Report dates |
@@ -786,17 +787,19 @@ Stops two runs from doing the same work at once. *A lock lives exactly as long a
 * Another run asks without waiting on Teradata and tries again every second, up to its wait time.
 * A run uses one extra Teradata session for each lock it holds at the same time \(usually 1 to 3).
 * Setting {{LOCK_MODE}} {{TABLE}} brings back the old behaviour: committed rows that expire after {{LOCK_TTL_MINUTES}}.
+* A row left in {{TABLE}} mode is busy until its {{Expires_Dtts}}, then the next run takes it over. Use the same {{LOCK_MODE}} in every Variable; a trigger cannot change it.
 
 || Column || Values || What it is for ||
 | {{Lock_Key}} | See list below | What is locked |
 | {{Owner_ID}} | Random id | The run holding it |
 | {{Acquired_Dtts}} | Timestamp | When it was taken |
-| {{Expires_Dtts}} | Timestamp | When it can be taken over by another run |
+| {{Expires_Dtts}} | Timestamp | {{TABLE}} mode: when another run can take it over. {{SESSION}} mode: shown only |
 
 || {{Lock_Key}} || Held by || What happens when it is taken ||
 | {{SEQ:<project>\|<table>\|<run type>}} | BATCH_CREATION | Waits up to 300 seconds, then fails and retries next run |
 | {{REQ:<Req_ID>}} | FILE_LOAD, SOURCE_LOAD, EXPORT_LOAD | Waits up to 300 seconds, then fails. BATCH_CLOSE and OVERRIDE_DECISIONS skip to next run |
 | {{BTCH:STAGE <db>.<table>}} | FILE_LOAD, SOURCE_LOAD | File or pull becomes {{LOAD_INCOMPLETE}}, picked up next run |
+| {{ROWSEQ:<core db>.<core table>}} | FILE_LOAD, SOURCE_LOAD | Numbering {{ROW_SEQUENCE}} rows for that core table. Waits up to 300 seconds, then the file or pull becomes {{LOAD_INCOMPLETE}}, picked up next run |
 | {{BTCH:EXPORT <db>.<table>}} | EXPORT_LOAD | Waits up to 300 seconds, then {{EXPORT_LOAD_FAILED}} |
 | {{RULES:<Btch_ID>}} | FILE_RULES | Left for next run |
 | {{OBJ:<hash>}} | FILE_CHECK, FILE_LOAD | File skipped this run |
@@ -1041,7 +1044,7 @@ h3. Framework settings \({{"settings": \{...\}}})
 | {{FILE_RULES_MODE}} | {{GATE}} | {{GATE}} = a failed rule gives {{FAILED}}. {{ANNOTATE}} = {{PASSED_WITH_WARNINGS}} |
 | {{RELEASE_TIME}} | None | {{HH:MM}}: on the close date, export or pull only from that time |
 | {{LOCK_TIMEOUT_SECONDS}} | {{300}} | Seconds a step waits for a busy batch or export table before that batch fails |
-| {{LOCK_MODE}} | {{SESSION}} | {{SESSION}}: a lock goes with the run that holds it. {{TABLE}}: committed lock rows that expire after {{LOCK_TTL_MINUTES}} |
+| {{LOCK_MODE}} | {{SESSION}} | {{SESSION}}: a lock goes with the run that holds it. {{TABLE}}: committed lock rows that expire after {{LOCK_TTL_MINUTES}}. Use the same value in every Variable; not taken from a trigger |
 | {{LOCK_TTL_MINUTES}} | {{240}} | Only with {{LOCK_MODE}} {{TABLE}}: minutes after which a lock left by a killed run expires |
 | {{HEARTBEAT_STALE_MINUTES}} | {{30}} | Minutes after which {{health}} lists a load in progress as stuck |
 | {{NOTIFY_BACKEND}} | {{airflow}} | {{airflow}} \(email through {{smtp_default}}) or {{log}} |
@@ -1095,7 +1098,7 @@ h3. One DAG at several times \(timed runs)
  "runs": [{"name": "DLY", "run_type": "DLY", "schedule_interval": "0 20 * * *", "settings": {"RELEASE_TIME": "20:00"}},
           {"name": "MNT", "run_type": "MNT", "schedule_interval": "0 6 * * *"}]}
 {code}
-A scheduled run uses the entry for its time. A manual run uses the entries named in {{run}}, otherwise the entries in the trigger's scope, otherwise the Variable's own scope, plus what the trigger gives.
+A scheduled run uses the entry for its time. A manual run uses the entries named in {{run}}, otherwise the entries in the trigger's scope, otherwise the Variable's own scope, plus what the trigger gives. An entry named in {{run}} whose own {{run_type}} or scope differs from the trigger's fails the task \("runs entry … does not match the trigger").
 
 *A trigger's scope picks the {{runs}} entries.* When a manual or triggered run gives {{project}}, {{table_group}}, {{table}}, {{run_type}} or {{source}}, only the entries in that scope run.
 
@@ -1365,7 +1368,7 @@ WHERE Btch_ID = '<Btch_ID>' AND Event_Ty LIKE 'FILE_RULES%' ORDER BY Event_Dtts 
 
 # Look at the lock. The key is in the message. {{locks}} from the command line lists every lock with {{held}} \(true = a running session holds it).
 # Held: find its run by {{Acquired_Dtts}} among the running DAG runs. Let it finish, or stop it in Airflow; its locks go when it ends.
-# Not held \(a row left by {{LOCK_MODE}} {{TABLE}}): nothing to do, the next run takes it over. Or remove it with {{release-lock \-\-key "<Lock_Key>"}}, which refuses a held lock.
+# Not held \(a row left by {{LOCK_MODE}} {{TABLE}}): the next run takes it over once its {{Expires_Dtts}} has passed. To free it sooner remove it with {{release-lock \-\-key "<Lock_Key>"}}, which refuses a held lock.
 # Run the step again.
 
 Never delete a lock row by hand in Teradata.
@@ -1510,7 +1513,8 @@ Every configured SQL is written to the task log as it runs: internal source quer
 | {{SOURCE_QUERY_FAILED}} "the query on … failed" | {{Src_Sql_Txt}} fails on the source | Run the query from the log by hand and fix it |
 | Teradata pull fails "Object '…_$ENV_V…' does not exist" | {{$env}} is not replaced inside {{Src_Sql_Txt}} | Name the environment's database in the query |
 | Internal source {{WAITING}} | No rows yet before the close date | Normal. Tried again each run |
-| {{LOAD_INCOMPLETE}}, {{STAGING_TABLE_BUSY}} | Another run is loading into the same staging table | Nothing. The next run loads it. For {{STAGING_LOCK_STALE}} see the lock procedure |
+| {{LOAD_INCOMPLETE}}, {{STAGING_TABLE_BUSY}} | Another run is loading into the same staging table, or \("the ROW_SEQUENCE numbers of core table …") another load is numbering rows of the same core table | Nothing. The next run loads it. For {{STAGING_LOCK_STALE}} see the lock procedure |
+| Manual run fails "runs entry … does not match the trigger" | The entry named in {{run}} has its own run type or scope, different from the trigger's | Name the right entry, or leave out {{run}} |
 | {{LockTimeout … REQ:<Req_ID>}} | Another run is on that batch row | Wait for the next run. Who holds it: see the lock procedure |
 | {{EXPORT_LOAD_FAILED}} {{LockTimeout … BTCH:EXPORT …}} | Another export into that table took longer than {{LOCK_TIMEOUT_SECONDS}} | See "An export takes long". The next run exports the batch again |
 | Later runs say "locked" after a task ran past its timeout | Only with {{LOCK_MODE}} {{TABLE}}: the killed task could not remove its locks | See the lock procedure. Raise {{execution_timeout_minutes}} |

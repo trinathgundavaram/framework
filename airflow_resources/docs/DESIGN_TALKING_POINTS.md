@@ -115,6 +115,8 @@ Principles to state up front (each comes back on a later page):
 - Dashed arrows are ordering rules, not triggers: batches exist before data; carry-forwards before the close; the
   evening export before the close.
 - FILE_LOAD and SOURCE_LOAD are independent. A table loaded by both waits its turn (staging-table lock).
+  Row IDs of one core table are numbered one load at a time, above the highest in core and every staging
+  table feeding it, so they never repeat.
 - Keep FILE_LOAD out of the window between BATCH_CLOSE and BATCH_CREATION; a file arriving then finds its batch
   closed and is rejected (it can be accepted later with an override).
 

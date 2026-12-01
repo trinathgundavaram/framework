@@ -71,7 +71,7 @@ class ExportLoader:
         for b in todo:
             groups.setdefault(b["btch_id"], []).append(b)
         for rows in groups.values():
-            e = exports[(rows[0]["project_cd"], rows[0]["table_nm"])]
+            e = exports[(code(rows[0]["project_cd"]), code(rows[0]["table_nm"]))]
             if e.pre_sql or e.post_sql:
                 self._export_with_steps(e, rows, s)
                 continue
@@ -161,7 +161,7 @@ class ExportLoader:
         for name in dict.fromkeys(code(n) for n in names):
             rows = self.conn.execute("SELECT * FROM GOVT_RGLTRY_RequestControl WHERE UPPER(TRIM(Btch_ID)) = %s ORDER BY Req_ID",
                                      (code(name),)).fetchall()
-            found = [b for b in rows if (b["project_cd"], b["table_nm"]) in exports
+            found = [b for b in rows if (code(b["project_cd"]), code(b["table_nm"])) in exports
                      and scope.covers(b["project_cd"], b["table_nm"], b["run_ty"], b["src_id"])]
             if not rows:
                 log.warning("EXPORT_LOAD | %s | not run: no such batch", name)
@@ -194,7 +194,7 @@ class ExportLoader:
                         OR (ch.changed_at IS NOT NULL AND (ex.exported_at IS NULL OR ch.changed_at > ex.exported_at))
                         OR (c.Resolution_Ty = 'CARRY_FORWARD' AND rch.changed_at > ex.exported_at)){where}
                  ORDER BY c.Req_ID""", [*changes, *changes, *stats, *params]).fetchall()
-        return [b for b in rows if (b["project_cd"], b["table_nm"]) in exports]
+        return [b for b in rows if (code(b["project_cd"]), code(b["table_nm"])) in exports]
 
     def _data_chain(self, b: dict) -> list[str]:
         """This batch and the batches it reuses, ending with the one whose core rows are its data; [] = no data."""
@@ -530,7 +530,7 @@ class RulesRunner:
             return
         bindings = cfgmod.rule_bindings(self.conn, b["project_cd"], b["table_nm"], "*", run_ty) or [
             cfgmod.RuleBinding(b["project_cd"], b["table_nm"], "*", run_ty, b["table_nm"], run_ty)]
-        exp = self._exports.get((b["project_cd"], b["table_nm"]))
+        exp = self._exports.get((code(b["project_cd"]), code(b["table_nm"])))
         log.info("FILE_RULES | %s | rule group(s) %s", btch_id,
                  ", ".join(f"{x.gre_rule_group}/{x.gre_rule_variant}" for x in bindings))
         outcome = self.rules.run(self.conn, bindings, {
@@ -694,7 +694,7 @@ def run_gre(conn, rule_group: str, rule_variant: str, run_params: dict) -> list:
         raise RuntimeError(f"GRE rule_group {rule_group} did not complete: status {summary['status']}")
     if summary.get("errored"):
         raise RuntimeError(f"GRE rule_group {rule_group}: {summary['errored']} rule(s) could not run (see the GRE log "
-                           "and gre_rule_errors for run_key " + run_params["btch_id"] + ")")
+                           f"and gre_rule_errors for run_key {run_params.get('btch_id')})")
     rows = conn.execute(f"SELECT rule_id, status FROM {ident(meta_db)}.gre_results WHERE run_id = %s",
                         (summary["run_id"],)).fetchall()
     if not rows:

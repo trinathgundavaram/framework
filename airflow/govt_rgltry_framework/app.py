@@ -89,7 +89,7 @@ class App:
         return IntakeProcessor(self.conn, self.clock, self.settings)
 
     def run_module(self, name: str, params: Optional[dict] = None) -> ModuleOutcome:
-        """Run a module by name (see modules.py)."""
+        """Run a module by name (see MODULES)."""
         return run_module(self, name, params)
 
     def create_batches(self, **kw) -> ScheduleSummary:

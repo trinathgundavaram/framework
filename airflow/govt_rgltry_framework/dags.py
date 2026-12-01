@@ -277,7 +277,7 @@ TRIGGER_KEYS = ("settings", "gre", "log_level", "fail_on_problems", *FILTER_KEYS
 HANDOFF = "handoff"
 TRIGGER_FILE_KEYS = ("share", "file", "folder")
 TRIGGER_BLOCKED_SETTINGS = ("RULE_ENGINE", "GRE_ENTRYPOINT", "FILE_STORE", "LOCAL_STORE_ROOT", "METADATA_SCHEMA",
-                            "ENVIRONMENT", "ENV_VALUE")
+                            "ENVIRONMENT", "ENV_VALUE", "LOCK_MODE")
 TRIGGER_GRE_KEYS = ("run_params", "text_params", "extra_filters")
 
 
@@ -625,7 +625,11 @@ def build_step_dag(dag_id: str, step: str, variable_key: str) -> DAG:
             raise AirflowFailException(f"{step}: {e}") from None
         for index in chosen:
             entry = "the Variable's own scope" if index is None else f"runs entry {index + 1}"
-            given = overrides if index is None else entry_scope(step_scopes(variable)[index], overrides)[0] or overrides
+            given, why = (overrides, "") if index is None else entry_scope(step_scopes(variable)[index], overrides)
+            if given is None:
+                logger.error("%s with %s not run: %s", step, entry, why)
+                failed.append((f"{entry} does not match the trigger: {why}", True))
+                continue
             logger.info("%s with %s", step, entry)
             try:
                 outcomes.append(run_govt_rgltry_step(step, variable_key, overrides=given, scope_index=index))

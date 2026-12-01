@@ -639,20 +639,21 @@ Emails every alert not sent yet, one email per alert, then marks it sent. A fail
 
 ## GOVT_RGLTRY_Lock (all steps)
 
-Stops two runs from doing the same work at once. A run removes its locks when it ends. A killed run's lock stays until it expires (default 240 minutes).
+Stops two runs from doing the same work at once. With `LOCK_MODE` `SESSION` (the default) each lock is held by a Teradata session of the run and goes when the run ends, however it ends (finished, failed, aborted or killed); its row is not committed and is seen only with `LOCKING ROW FOR ACCESS`. With `LOCK_MODE` `TABLE` the row is committed and a killed run's lock stays until `Expires_Dtts` (default 240 minutes).
 
 | Column | Values | What it is for |
 |---|---|---|
 | `Lock_Key` | See list below | What is locked |
 | `Owner_ID` | Random id | The run holding it |
 | `Acquired_Dtts` | Timestamp | When it was taken |
-| `Expires_Dtts` | Timestamp | When it can be taken over by another run |
+| `Expires_Dtts` | Timestamp | `TABLE` mode: when another run can take it over. `SESSION` mode: shown only |
 
 | `Lock_Key` | Held by | What happens when it is taken |
 |---|---|---|
 | `SEQ:<project>\|<table>\|<run type>` | BATCH_CREATION | Waits up to 300 seconds, then fails and retries next run |
 | `REQ:<Req_ID>` | FILE_LOAD, SOURCE_LOAD, EXPORT_LOAD | Waits up to 300 seconds, then fails. BATCH_CLOSE and OVERRIDE_DECISIONS skip to next run |
 | `BTCH:STAGE <db>.<table>` | FILE_LOAD, SOURCE_LOAD | File or pull becomes `LOAD_INCOMPLETE`, picked up next run |
+| `ROWSEQ:<core db>.<core table>` | FILE_LOAD, SOURCE_LOAD | Numbering `ROW_SEQUENCE` rows for that core table: waits up to 300 seconds, then the file or pull becomes `LOAD_INCOMPLETE`, picked up next run |
 | `BTCH:EXPORT <db>.<table>` | EXPORT_LOAD | Waits up to 300 seconds, then `EXPORT_LOAD_FAILED` |
 | `RULES:<Btch_ID>` | FILE_RULES | Left for next run |
 | `OBJ:<hash>` | FILE_CHECK, FILE_LOAD | File skipped this run |

@@ -55,6 +55,24 @@ def parse_uri(uri: str) -> tuple[str, str]:
     return share, folder + "/" if folder else ""
 
 
+def location_key(location: tuple) -> tuple[str, str]:
+    """A (share, folder) as compared: not case sensitive (NAS paths are not)."""
+    share, folder = location
+    return (share or "").casefold(), (folder or "").casefold()
+
+
+def same_location(a: tuple, b: tuple) -> bool:
+    return location_key(a) == location_key(b)
+
+
+def distinct_locations(locations) -> list[tuple[str, str]]:
+    """(share, folder) locations without the ones that differ only in case (the first spelling is kept), sorted."""
+    out: dict = {}
+    for loc in locations:
+        out.setdefault(location_key(loc), loc)
+    return sorted(out.values(), key=location_key)
+
+
 def basename(path: str) -> str:
     return path.rsplit("/", 1)[-1]
 

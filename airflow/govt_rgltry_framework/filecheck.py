@@ -17,7 +17,7 @@ from typing import Optional
 
 from govt_rgltry_framework import config as cfgmod
 from govt_rgltry_framework import db
-from govt_rgltry_framework.adapters import FileStore, basename, dirname, parse_uri
+from govt_rgltry_framework.adapters import FileStore, basename, dirname, parse_uri, same_location
 from govt_rgltry_framework.audit import EventLogger
 from govt_rgltry_framework.common import Clock, ConfigError, code
 from govt_rgltry_framework.config import (CheckOptions, FieldRule, FileConfig, MatchError, Scope, check_options, data_fields,
@@ -413,8 +413,7 @@ class FileChecker:
             findings.append(("FILE_NAME", str(e)))
         if m:
             cfg = m.cfg
-            share, folder = parse_uri(cfg.src_file_path)
-            if info.share != share or dirname(info.path) != folder:
+            if not same_location((info.share, dirname(info.path)), parse_uri(cfg.src_file_path)):
                 findings.append(("FILE_NAME", f"{name} matched Cfg_ID {cfg.cfg_id} but is not in its inbound location"))
             run_ty = code(m.run_ty)
             where = f"{cfg.project_cd}/{cfg.table_nm}/{cfg.src_id}"

@@ -1,6 +1,6 @@
 # Government Regulatory Batch Framework – Test Cases (Airflow / Teradata)
 
-**Version:** framework 0.3.88. **Environment:** CMSUNIV DEV (`HSABC_DEV`, `CMSUNIV_FILELAND_DEV_T`,
+**Version:** framework 0.3.89. **Environment:** CMSUNIV DEV (`HSABC_DEV`, `CMSUNIV_FILELAND_DEV_T`,
 `CMSUNIV_STAGE_DEV_T`, `CMSUNIV_CORE_DEV_T`, `EXPORT_FEED_DEV_T`, NAS `chs_dms/Dev/OSS_Inbound/External/CMSUNIV`).
 Run types `DLY`, `WKLY`, `MNT`, `IN1`, `CMS`. Replace dates, batch IDs and sources with the ones of your run.
 
@@ -45,7 +45,7 @@ Run types `DLY`, `WKLY`, `MNT`, `IN1`, `CMS`. Replace dates, batch IDs and sourc
 
 | # | Item | How to check |
 |---|---|---|
-| P1 | Framework 0.3.88 and `rules_engine` deployed in the DAGs folder; the 11 CMS Universe DAGs (`GOVT_RGLTRY_CMS_UNIVERSE_*`) visible, no import errors | Airflow UI → DAGs; Browse → DAG import errors empty |
+| P1 | Framework 0.3.89 and `rules_engine` deployed in the DAGs folder; the 11 CMS Universe DAGs (`GOVT_RGLTRY_CMS_UNIVERSE_*`) visible, no import errors | Airflow UI → DAGs; Browse → DAG import errors empty |
 | P2 | Metadata tables from `sql/schema.sql` exist in `HSABC_DEV` (20 tables) | Q12 |
 | P3 | CMSUNIV configuration loaded (`examples/cmsuniv_setup.sql`), run types `DLY` / `WKLY` | `SELECT Run_Ty, Sched_Cd, SLA_Days FROM HSABC_DEV.GOVT_RGLTRY_RunType;` |
 | P4 | Staging and core tables created; feed tables `EXPORT_FEED_DEV_T.SDO_CMSUNIV_*` exist with `Btch_ID` and `Src_Data_Key` | `SHOW TABLE` on a few |
@@ -215,6 +215,7 @@ Put the file in the inbound folder, trigger FILE_CHECK. Nothing is loaded. FILE_
 | FC-09 | Keep the chain going | FILE_CHECK Variable `"fail_on_problems": false`; one good + one bad file | Task succeeds; FILE_LOAD still triggered and loads the good file |
 | FC-10 | Case | File name in other case, record types lower case | Passes (nothing is case sensitive) |
 | FC-11 | Invalid characters | `INVALID_CHARACTERS` `<,>,~`; a file with `<` in the header, `>` and `~` in data rows, `<` in the trailer | `FAILED` `INVALID_CHARACTERS`, every offending line listed with the characters found (header and trailer included); error log has one row per line; a file without them passes; FILE_LOAD rejects the same file (`FILE_CONTENT_CHECK_FAILED`) |
+| FC-12 | Folder case | FILE_CHECK `{"table":"ODAG3"}` with the config path in another case than the NAS folder (as FL-34) | Checked normally; no "not in its inbound location" finding |
 
 ---
 
@@ -238,7 +239,7 @@ Trigger FILE_LOAD. Check Q4 (load), Q6 (staging), Q7 (core), Q3 (timeline), file
 | FL-12 | Batch closed | GOOD for a closed batch | `REJECTED` `FILE_REJECTED_BATCH_CLOSED`; file in `Error/` |
 | FL-13 | Rejected by check | BAD_VALUE with `CHECK_ON_LOAD` or a staging type error | `REJECTED` (`FILE_CONTENT_CHECK_FAILED` / `FILE_PARSE_ERROR` with line); error log holds the record |
 | FL-14 | Staging table busy | Start SOURCE_LOAD and FILE_LOAD for the same staging table together | One waits; if more than 30 s: `LOAD_INCOMPLETE` (`Reject_Rsn_Cd = STAGING_TABLE_BUSY`), loaded by the next run; no error |
-| FL-15 | Stale staging lock | Leave a lock row older than 30 min (Q10) | `STAGING_LOCK_STALE` alert with the `release-lock` command; files wait |
+| FL-15 | Stale staging lock | Keep a SOURCE_LOAD pulling into the staging table for 30 min or more, or (DEV) insert a lock row nobody holds: `INSERT INTO HSABC_DEV.GOVT_RGLTRY_Lock VALUES ('BTCH:STAGE <db>.<table>', 'old', CURRENT_TIMESTAMP - INTERVAL '31' MINUTE, CURRENT_TIMESTAMP + INTERVAL '1' DAY);`, then run FILE_LOAD | File `LOAD_INCOMPLETE` (`STAGING_TABLE_BUSY`); one `STAGING_LOCK_STALE` alert naming the `locks` and `release-lock` commands; files wait. Remove the inserted row with `release-lock` afterwards |
 | FL-16 | Move failure | Remove delete rights on the inbound folder; load | Loaded once; `FILE_MOVE_FAILED` emailed once; next runs only retry the move (no second load) |
 | FL-17 | System failure | Stop Teradata access mid-run (or wrong password) | `PROCESS_FAILURE`; task retried after 5 min; file stays; no partial core |
 | FL-18 | Unsupported type | `.xlsx` file | `FILE_TYPE_NOT_SUPPORTED` |
@@ -254,6 +255,10 @@ Trigger FILE_LOAD. Check Q4 (load), Q6 (staging), Q7 (core), Q3 (timeline), file
 | FL-28 | Reports to another path | FILE_LOAD and FILE_CHECK `settings` `CONTROL_REPORT_FOLDER` = `nas://chs_dms/$Env/OSS_Reports/CMSUNIV/ControlReport`, `ERROR_LOG_FOLDER` = `nas://chs_dms/$Env/OSS_Reports/CMSUNIV/ErrorLog`; one GOOD and one BAD_VALUE file | Report `ControlReport_CMSUNIV_<time>.txt` and `<file>_errors.txt` in those folders (`$env` resolved, folders created); none in the inbound folder; `error_log` in the step report points there |
 | FL-29 | Reports default | Same without the two settings | `ControlReport/ControlReport_<time>.txt` and `ErrorLog/` inside the inbound folder, as before |
 | FL-30 | Bad report path | `ERROR_LOG_FOLDER` = `ftp://x/y` | Task fails "ERROR_LOG_FOLDER: unsupported file location"; nothing loaded |
+| FL-31 | Row IDs across file and pull | A core table loaded by a file and an internal source, both with a `ROW_SEQUENCE` ID column: load a file, then run SOURCE_LOAD, then another file (pull not yet promoted to core) | IDs continue across all three (no ID twice in staging or core): each load starts above the highest in core and in every staging table of that core table |
+| FL-32 | Row numbering busy | As FL-31, start FILE_LOAD and SOURCE_LOAD at the same time with `"settings":{"LOCK_TIMEOUT_SECONDS":1}` | One numbers first; the other is `LOAD_INCOMPLETE` (`STAGING_TABLE_BUSY`) "the ROW_SEQUENCE numbers of core table … is in use by another run" (no error) and loads on the next run, its earlier row `RELOADED` |
+| FL-33 | FastLoad row IDs | After FL-31, a large file with `LOAD_ENGINE` `FASTLOAD` | IDs start above the highest already in staging and core, numbered 1 … n in file order on top of it |
+| FL-34 | Folder case | File config path `…/CMSUNIV/Inbound` while the NAS folder is `…/cmsuniv/inbound` (or the reverse) | File loaded from that folder (not "not in its inbound location"); a shared folder spelled in another case by two configs is one folder |
 
 ---
 
@@ -277,6 +282,7 @@ Trigger SOURCE_LOAD (`{"table_group": "SNPCC"}` to limit). Check the SQL log lin
 | SL-12 | Same Teradata system | Internal source with `Src_Db_Ty = TERADATA`, no connection | INSERT … SELECT on Teradata; rows loaded |
 | SL-13 | Type conversion / NOT NULL | Pull into a typed core, or a NOT NULL gap | As FL-03 / FL-05 (`CORE_TYPE_MISMATCH`) |
 | SL-14 | Concurrent with FILE_LOAD | SL-01 while FILE_LOAD loads the same staging table | Both succeed (one waits); each source keeps its staging rows |
+| SL-15 | Deferred pull run again | A pull `LOAD_INCOMPLETE` (SL-14 or FL-32); next SOURCE_LOAD | The pull loads with a new load row; the earlier `LOAD_INCOMPLETE` row of the same source and batch is `RELOADED` |
 
 ---
 
@@ -426,8 +432,11 @@ Trigger BATCH_CLOSE on / after the close date. Check Q1 / Q2 / Q5.
 | AF-18 | Abort frees the locks | Trigger FILE_LOAD with a large file; while it stages, mark the task failed in Airflow; run `locks`; trigger FILE_LOAD again | Within seconds of the abort `locks` shows no `OBJ:` / `REQ:` / `BTCH:STAGE` lock of that run; the new run loads the file (no `STAGING_TABLE_BUSY`, no wait for an expiry) |
 | AF-19 | Lock held by a running run | Start SOURCE_LOAD and, while it pulls, FILE_LOAD for a source on the same staging table; run `locks` | `locks` shows `BTCH:STAGE …` with `held: true`; FILE_LOAD's file is `LOAD_INCOMPLETE` (`STAGING_TABLE_BUSY`) and loaded by the next run |
 | AF-20 | release-lock refuses a held lock | During AF-19: `release-lock --key "BTCH:STAGE <db>.<table>"` | Refused: `lock … is held by a run that is still connected`; nothing deleted |
-| AF-21 | Leftover row is taken over | Insert a lock row by hand (DEV): `INSERT INTO HSABC_DEV.GOVT_RGLTRY_Lock VALUES ('BTCH:STAGE <db>.<table>', 'old', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + INTERVAL '1' DAY);` then run FILE_LOAD | `locks` shows it with `held: false`; FILE_LOAD takes it, loads, and the row is gone afterwards |
+| AF-21 | Expired leftover row is taken over | Insert a lock row nobody holds, already expired (DEV): `INSERT INTO HSABC_DEV.GOVT_RGLTRY_Lock VALUES ('BTCH:STAGE <db>.<table>', 'old', CURRENT_TIMESTAMP - INTERVAL '2' HOUR, CURRENT_TIMESTAMP - INTERVAL '1' HOUR);` then run FILE_LOAD | `locks` shows it with `held: false`; FILE_LOAD takes it, loads, and the row is gone afterwards |
 | AF-22 | Worker killed | Kill the worker process (or pod) during an EXPORT_LOAD; check `locks` and DBC.SessionInfoV | The lock is freed when Teradata ends the session (immediately for a closed connection; after the session timeout for a lost machine); the next run exports the batch |
+| AF-23 | Unexpired leftover row stays busy | Insert the AF-21 row with `Expires_Dtts` `CURRENT_TIMESTAMP + INTERVAL '1' DAY` (as a run on `LOCK_MODE` `TABLE` would leave it); run FILE_LOAD; then `release-lock --key` it and run FILE_LOAD again | First run: file `LOAD_INCOMPLETE` (`STAGING_TABLE_BUSY`), the row is not taken over; `release-lock` removes it (`held: false`); second run loads |
+| AF-24 | LOCK_MODE not from a trigger | Trigger FILE_LOAD with `{"settings":{"LOCK_MODE":"TABLE"}}` | Warning `not taken from the trigger (set them in the Variable): settings.lock_mode`; the run uses the Variable's `LOCK_MODE` |
+| AF-25 | Named entry against the trigger | Timed `runs` DLY / MNTH (AF-15); manual trigger `{"run":"MNTH","run_type":"DLY"}`; then `{"run":"DLY","run_type":"dly"}` | First: task fails, no retry, "runs entry … does not match the trigger: its run_type is MNTH, the trigger asked for DLY", nothing run. Second: the DLY entry runs |
 
 ---
 
@@ -510,6 +519,7 @@ test folders. Trigger `GOVT_RGLTRY_CMS_UNIVERSE_FILE_MOVE` and look at the folde
 | FM-12 | No file data in the log | Any run | The log has file names, folders and counts only |
 | FM-13 | `rename` and a rerun | `OSS_Backup` (`rename`) has an older `X.txt`; `OSS_Audit` has another `X.txt` (`fail`); run, then remove the file from `OSS_Audit` and run again | First run: `X_1.txt` in `OSS_Backup`, failed at `OSS_Audit`, file stays. Second run: `already in … as X_1.txt (same content)` (no `X_2.txt`), `OSS_Audit` copied, moved |
 | FM-14 | Same size, other content | A file in the target with the same name and size but one changed trailer count (`T|100` vs `T|101`) | Not `already in`: the content differs (SHA-256), so `on_exists` applies |
+| FM-15 | Target = source in another case | A job whose target folder is the source folder spelled in another case | Task fails: "target 1 is the source folder"; nothing copied |
 
 ---
 
@@ -520,17 +530,17 @@ test folders. Trigger `GOVT_RGLTRY_CMS_UNIVERSE_FILE_MOVE` and look at the folde
 | CFG | 12 | | | | | |
 | BC | 21 | | | | | |
 | IN | 7 | | | | | |
-| FC | 11 | | | | | |
-| FL | 30 | | | | | |
-| SL | 14 | | | | | |
+| FC | 12 | | | | | |
+| FL | 34 | | | | | |
+| SL | 15 | | | | | |
 | OV | 8 | | | | | |
 | EX | 24 | | | | | |
-| RU | 15 | | | | | |
+| RU | 28 | | | | | |
 | CL | 10 | | | | | |
 | NT | 5 | | | | | |
-| AF | 13 | | | | | |
+| AF | 25 | | | | | |
 | AD | 6 | | | | | |
 | LG | 5 | | | | | |
 | E2E | 9 | | | | | |
-| UP | 7 | | | | | |
-| FM | 14 | | | | | |
+| UP | 8 | | | | | |
+| FM | 15 | | | | | |
