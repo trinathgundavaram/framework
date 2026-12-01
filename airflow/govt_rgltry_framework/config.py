@@ -454,11 +454,11 @@ def rule_bindings(conn, project_cd: str, table_nm: str, src_id: str, run_ty: str
             WHERE UPPER(TRIM(Project_Cd)) = %(p)s AND UPPER(TRIM(Table_Nm)) IN (%(t)s, '*') AND UPPER(TRIM(Src_ID)) IN (%(s)s, '*')
               AND UPPER(TRIM(Run_Ty)) IN (%(r)s, '*') AND Active_Ind = 1""",
         {"p": code(project_cd), "t": code(table_nm), "s": code(src_id), "r": code(run_ty)}).fetchall()
-    rows.sort(key=lambda r: (r["gre_rule_group"], r["gre_rule_variant"],
+    rows.sort(key=lambda r: (code(r["gre_rule_group"]), code(r["gre_rule_variant"]),
                              (r["table_nm"] == "*") + (r["src_id"] == "*") + (r["run_ty"] == "*")))
     out: dict[tuple[str, str], RuleBinding] = {}
     for r in rows:
-        out.setdefault((r["gre_rule_group"], r["gre_rule_variant"]), RuleBinding(
+        out.setdefault((code(r["gre_rule_group"]), code(r["gre_rule_variant"])), RuleBinding(
             code(r["project_cd"]), code(r["table_nm"]), code(r["src_id"]), code(r["run_ty"]), r["gre_rule_group"],
             r["gre_rule_variant"]))
     return list(out.values())
@@ -1027,15 +1027,30 @@ def validate_all(conn: Connection, settings=None, run_date: Optional[date] = Non
                     add("EXPORT_CONFIG", f"{where}: export columns with no core column (loaded as NULL): "
                                          f"{', '.join(empty)}", "WARNING")
 
-    for r in conn.execute("SELECT * FROM GOVT_RGLTRY_RuleBinding WHERE Active_Ind = 1 "
-                          "ORDER BY Project_Cd, Table_Nm, Src_ID, Run_Ty").fetchall():
+    bindings = conn.execute("SELECT * FROM GOVT_RGLTRY_RuleBinding WHERE Active_Ind = 1 "
+                            "ORDER BY Project_Cd, Table_Nm, Src_ID, Run_Ty").fetchall()
+    variants: dict[tuple, set] = {}
+    for r in bindings:
         if code(r["project_cd"]) not in projects:
             add("RULE_BINDING_PROJECT", f"rule binding project {r['project_cd']} is not in GOVT_RGLTRY_Project")
         label = (f"rule binding {r['project_cd']}/{r['table_nm']}/{r['src_id']}/{r['run_ty']} "
                  f"{r['gre_rule_group']}:{r['gre_rule_variant']}")
-        if not any(x.project_cd == code(r["project_cd"]) and code(r["table_nm"]) in ("*", x.table_nm)
-                   and code(r["src_id"]) in ("*", x.src_id) and code(r["run_ty"]) in ("*", x.run_ty) for x in xw):
+        if code(r["src_id"]) != "*":
+            add("RULE_BINDING_SOURCE", f"{label}: Src_ID must be '*' (rules run per batch, for all its sources); "
+                                       "this row is never used")
+            continue
+        matched = [x for x in xw if x.project_cd == code(r["project_cd"]) and code(r["table_nm"]) in ("*", x.table_nm)
+                   and code(r["run_ty"]) in ("*", x.run_ty)]
+        if not matched:
             add("RULE_BINDING_NO_XWALK", f"{label}: matches no active crosswalk row")
+        for x in matched:
+            variants.setdefault((x.project_cd, x.table_nm, x.run_ty, code(r["gre_rule_group"])), set()).add(
+                code(r["gre_rule_variant"]))
+    for (p, t, rt, group), names in sorted(variants.items()):
+        if len(names) > 1:
+            add("RULE_BINDING_VARIANTS", f"rule bindings of {p}/{t} run type {rt}: rule group {group} is bound with "
+                                         f"variants {', '.join(sorted(names))}; GRE keeps only the last variant's "
+                                         "results current for a batch (bind one variant, or '*')", "WARNING")
 
     matcher = TemplateMatcher(cfgs)
     for c in matcher.configs:

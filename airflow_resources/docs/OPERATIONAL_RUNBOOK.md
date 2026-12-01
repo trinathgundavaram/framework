@@ -1,7 +1,7 @@
 # Government Regulatory Batch Framework – Operational Runbook
 
 **Audience:** business analysts, operations and support staff who set up and run projects on the framework, without
-reading the code. **Version:** framework 0.3.89 (Airflow 3 / Teradata).
+reading the code. **Version:** framework 0.3.90 (Airflow 3 / Teradata).
 
 **How to use this page**
 
@@ -329,8 +329,10 @@ two rules runs never write the GRE tables at the same time.
 
 | Result | `Rules_Stat` of the batch's loads | Timeline / alert | Task |
 |---|---|---|---|
-| All rules passed | `PASSED` (`PASSED_WITH_WARNINGS` under `ANNOTATE`) | `FILE_RULES_PASSED` | Success |
-| A rule failed | `FAILED` | `FILE_RULES_FAILED`, `RULES_VALIDATION_FAILED` (emailed) | Success (a result, not an error) |
+| All rules passed | `PASSED` | `FILE_RULES_PASSED` | Success |
+| All passed, some with a warning (GRE rule of severity WARN over its threshold) | `PASSED_WITH_WARNINGS` | `FILE_RULES_PASSED`, with the warned rules | Success |
+| A rule failed | `FAILED` | `FILE_RULES_FAILED`, `RULES_VALIDATION_FAILED` (emailed), with the failed rules (and any warned ones) | Success (a result, not an error) |
+| A rule failed under `ANNOTATE` | `PASSED_WITH_WARNINGS` | `FILE_RULES_PASSED`, the failed rules listed as warnings (not emailed) | Success |
 | The group has no active rules | `SKIPPED` | — | Success |
 | The batch has no data rows | `SKIPPED` (the GRE is not called) | — | Success |
 | A rule could not run, or the GRE failed | `ERROR`, tried again on the next run | `RULES_ENGINE_TECHNICAL_FAILURE` (emailed once) | Fails at the end; the other batches still run |
@@ -1322,7 +1324,7 @@ close date).
 | `Rules_Stat` | Meaning |
 |---|---|
 | `NOT_RUN` | Rules not run yet (FILE_RULES waits for the export when the table has one) |
-| `PASSED` / `PASSED_WITH_WARNINGS` | All rules passed (warnings under `FILE_RULES_MODE = ANNOTATE`) |
+| `PASSED` / `PASSED_WITH_WARNINGS` | All rules passed / passed with warnings: a GRE rule of severity WARN over its threshold, or under `FILE_RULES_MODE = ANNOTATE` a failed rule |
 | `FAILED` | A rule failed (reported, emailed; nothing else changes) |
 | `SKIPPED` | No active rules for the batch's table / run type, or the batch has no data rows |
 | `ERROR` | The engine could not run; tried again |
@@ -1518,7 +1520,7 @@ come from the Variable: `NOTIFY_BACKEND = airflow`, `DEFAULT_NOTIFY_EMAILS` = `e
 | `INSERT_BATCH_ROWS`, `INSERT_BATCH_BYTES` | `2000`, `500000` | Rows / bytes per insert batch |
 | `RULE_ENGINE` | `gre` | `gre` or `none` (no data quality rules) |
 | `GRE_ENTRYPOINT` | `govt_rgltry_framework.export:run_gre` | The function that runs a batch's rules (the framework's GRE bridge) |
-| `FILE_RULES_MODE` | `GATE` | `GATE` (a failed rule = `FAILED`) or `ANNOTATE` (= `PASSED_WITH_WARNINGS`) |
+| `FILE_RULES_MODE` | `GATE` | `GATE` (a failed rule = `FAILED`) or `ANNOTATE` (a failed rule = `PASSED_WITH_WARNINGS`) |
 | `RELEASE_TIME` | none | `HH:MM`: on the close date, export (or pull) only from that time |
 | `LOCK_TIMEOUT_SECONDS` | `300` | Seconds a step waits for a busy batch or export table before that batch fails (`LockTimeout`, 7.5); raise it in the export Variables when an export can take longer (11.25) |
 | `LOCK_MODE` | `SESSION` | `SESSION`: each lock is held by a Teradata session of the run and goes when the run ends, however it ends (7.5). `TABLE`: committed lock rows that expire after `LOCK_TTL_MINUTES` (before 0.3.88). Use the same value in every Variable; a trigger cannot change it |
@@ -2228,6 +2230,7 @@ differs from `schema.sql` (no rows = up to date). A NOT NULL column that should 
 | 0.3.87 | No database change. **A trigger's scope picks the `runs` entries**: a manual or triggered run giving `project`, `table_group`, `table`, `run_type` or `source` runs only the entries in that scope (an entry with its own different value is left out, one without the key runs; not case sensitive). One task per entry: the other tasks are skipped, not failed, and the triggered DAGs and success email still go. Timed `runs`: a manual run without `run` uses the matching entries (with their `settings`) instead of the Variable's own scope. No entry in the scope: the run fails. Before, every entry ran with the trigger's run type (e.g. a DLY manual export ran the WKLY and MNTH tasks as DLY) |
 | 0.3.88 | No database change. **Locks go with the run that holds them** (`LOCK_MODE` `SESSION`, new default): each lock is held by a Teradata session of the run as an open transaction on its `GOVT_RGLTRY_Lock` row; other runs ask with `NOWAIT` and try again each second up to their wait. A finished, failed, aborted, timed-out or killed run's sessions end and Teradata frees its locks at once: no expiry, no `release-lock` after an abort. A run uses one extra session per lock held at once (usually 1 to 3). `locks` shows `held`; `release-lock` refuses a held lock. Rows left by older runs are taken over once expired. `LOCK_MODE` `TABLE` keeps the old behaviour. Ask the DBA whether sessions idle for hours are ended (an idle-session timeout would free a long run's lock) |
 | 0.3.89 | No database change. **Row IDs (`ROW_SEQUENCE`) never repeat across files and pulls of one core table**: numbering starts above the highest in the core table and in every staging table that feeds it (files and internal sources, any case), and one load numbers at a time per core table (lock `ROWSEQ:<core database>.<core table>`; busy = `LOAD_INCOMPLETE` / `STAGING_TABLE_BUSY`, picked up next run); a FastLoad file is numbered while copied into staging. A `SESSION` run no longer takes over a live `TABLE`-mode lock: a `TABLE` row is busy until `Expires_Dtts`. `LOCK_MODE` cannot come from a trigger. A manual run naming a `runs` entry that conflicts with the trigger fails instead of running with mixed values. Folders (inbound, shared, FILE_CHECK, FILE_MOVE) are compared without case; batch codes in any case find their source and export configs; run types in hold / release lists are not case sensitive. A pull deferred and run again marks its earlier `LOAD_INCOMPLETE` row `RELOADED`. Removed: the control-report texts of the reject codes no run produces any more (`FILE_REJECTED_DUPLICATE`, `FILE_ZERO_RECORDS_REJECTED`, `FILE_REJECTED_RUNTY_NOT_CONFIGURED`) and the unused reading of `Allow_Zero_Rcd_Ind` (the column stays). Deploy: let running DAG runs finish before switching from 0.3.87 or older |
+| 0.3.90 | No database change. **GRE warnings show on the batch**: a GRE rule of severity WARN over its threshold now gives `PASSED_WITH_WARNINGS` with the warned rules in `FILE_RULES_PASSED` (before: plain `PASSED`); a `FAILED` event also lists any warned rules. **Rule bindings**: the same group / variant in any case runs once; `validate-config` gives the ERROR `RULE_BINDING_SOURCE` for a binding whose `Src_ID` is not `*` (it was never used) and the WARNING `RULE_BINDING_VARIANTS` when a rule group is bound with two variants for one table and run type (GRE keeps only the last variant's results current). An empty batch ID or run type reaches GRE as SQL `NULL` (`IS NULL` filter). Docs: the FILE_RULES result tables showed `PASSED_WITH_WARNINGS` for ANNOTATE when all rules pass; it is given when a rule fails. |
 | 0.3.83 | No database change. `td_conn_var` and `load_env` are required in every Variable, like `meta_db` (no `compliance_teradata` or `DEV` default): a Variable without one fails the task with `'<key>' is required in Airflow Variable '<variable>'`. The command line needs `FRAMEWORK_ENVIRONMENT` ("ENVIRONMENT is required" without it). `wdc_comp_oper_nas_var` is required in the FILE_CHECK, FILE_LOAD and FILE_MOVE Variables (no `comp_oper_creds` default): add `"wdc_comp_oper_nas_var": "comp_oper_creds"` (or your NAS Connection id) to those Variables before deploying. CMS Universe gets the ad-hoc export DAG `GOVT_RGLTRY_CMS_UNIVERSE_EXPORT_LOAD_ADHOC` (Variable `govt_rgltry_cms_universe_export_load_adhoc_config_var`, `run_type` `CMS`), like UMCM: copy the DAG file, create the Variable, and release CMS requests from that DAG; the scheduled export DAG is unchanged. `CONTROL_REPORT_FOLDER` and `ERROR_LOG_FOLDER` also take a full path (9.4); a folder name works as before. New standalone DAG FILE_MOVE (`GOVT_RGLTRY_<PROJECT>_FILE_MOVE`, 9.7 and 11.24): copies / moves files by name pattern from a folder to one or more folders; to use it copy the DAG file and create its Variable |
 
 ```sql

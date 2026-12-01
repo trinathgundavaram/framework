@@ -861,8 +861,10 @@ rules on that batch's rows only, calling the GRE's `run_rules()` in the task:
 
 | Outcome | `Rules_Stat` of the batch's loads | What else happens |
 |---|---|---|
-| All rules pass | `PASSED` (`PASSED_WITH_WARNINGS` under `FILE_RULES_MODE` = `ANNOTATE`) | `FILE_RULES_PASSED` on the timeline |
+| All rules pass | `PASSED` | `FILE_RULES_PASSED` on the timeline |
+| All pass, some with a warning (GRE rule of severity WARN over its threshold) | `PASSED_WITH_WARNINGS` | `FILE_RULES_PASSED` on the timeline, with the warned rules |
 | A rule fails | `FAILED` | `FILE_RULES_FAILED` on the timeline, `RULES_VALIDATION_FAILED` audit event, emailed by `NOTIFY` |
+| A rule fails under `FILE_RULES_MODE` = `ANNOTATE` | `PASSED_WITH_WARNINGS` | `FILE_RULES_PASSED` on the timeline, the failed rules listed as warnings (not emailed) |
 | No active rules, or no data rows | `SKIPPED` | nothing (no data rows: the GRE is not called) |
 | A rule could not run, or the GRE failed | `ERROR` | audited once, the batch runs again the next time it is handed on or named, the task fails at the end |
 

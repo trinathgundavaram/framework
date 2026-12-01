@@ -2480,7 +2480,9 @@
 </tbody>
 </table>
 <h4>GOVT_RGLTRY_RuleBinding (optional)</h4>
-<p>Without a row, the rule group named like the table runs, with the run type as variant. A row names other rule groups. Rows add up.</p>
+<p>Without a row, the rule group named like the table runs, with the run type as variant. A row names other rule groups. Rows add up;
+the same group and variant in any upper / lower case runs once. Bind one variant of a rule group per table and run type (or
+<code>*</code>): GRE keeps only the last variant's results current for a batch (<code>validate-config</code> warns <code>RULE_BINDING_VARIANTS</code>).</p>
 <table>
 <thead>
 <tr>
@@ -2507,7 +2509,7 @@
 <td><code>Src_ID</code></td>
 <td>Yes</td>
 <td><code>*</code></td>
-<td>Rules run per batch, for all its sources</td>
+<td>Rules run per batch, for all its sources. Another value is never used; <code>validate-config</code> gives the ERROR <code>RULE_BINDING_SOURCE</code></td>
 </tr>
 <tr>
 <td><code>Run_Ty</code></td>
@@ -2602,13 +2604,23 @@
 <tbody>
 <tr>
 <td>All rules passed</td>
-<td><code>PASSED</code> (<code>PASSED_WITH_WARNINGS</code> in ANNOTATE mode)</td>
+<td><code>PASSED</code></td>
 <td><code>FILE_RULES_PASSED</code></td>
+</tr>
+<tr>
+<td>All passed, some with a warning (a GRE rule of severity WARN over its threshold)</td>
+<td><code>PASSED_WITH_WARNINGS</code></td>
+<td><code>FILE_RULES_PASSED</code>, with the warned rules</td>
 </tr>
 <tr>
 <td>A rule failed</td>
 <td><code>FAILED</code></td>
-<td><code>FILE_RULES_FAILED</code>, <code>RULES_VALIDATION_FAILED</code> (emailed)</td>
+<td><code>FILE_RULES_FAILED</code>, <code>RULES_VALIDATION_FAILED</code> (emailed), with the failed rules (and any warned ones)</td>
+</tr>
+<tr>
+<td>A rule failed, <code>FILE_RULES_MODE</code> = <code>ANNOTATE</code></td>
+<td><code>PASSED_WITH_WARNINGS</code></td>
+<td><code>FILE_RULES_PASSED</code>, the failed rules listed as warnings (not emailed)</td>
 </tr>
 <tr>
 <td>No active rules, or no data rows</td>
@@ -3799,7 +3811,7 @@ WHERE Project_Cd = 'CMSUNIV' AND Table_Nm = 'ODAG3';
 <tr>
 <td><code>FILE_RULES_MODE</code></td>
 <td><code>GATE</code></td>
-<td><code>GATE</code> = a failed rule gives <code>FAILED</code>. <code>ANNOTATE</code> = <code>PASSED_WITH_WARNINGS</code></td>
+<td><code>GATE</code> = a failed rule gives <code>FAILED</code>. <code>ANNOTATE</code> = a failed rule gives <code>PASSED_WITH_WARNINGS</code></td>
 </tr>
 <tr>
 <td><code>RELEASE_TIME</code></td>

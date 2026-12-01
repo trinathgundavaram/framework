@@ -558,13 +558,15 @@ Runs the GRE data quality rules on the batches EXPORT_LOAD hands on: the batch I
 
 ### GOVT_RGLTRY_RuleBinding (optional)
 
-Without a row, the rule group named like the table runs, with the run type as variant. A row names other rule groups. Rows add up.
+Without a row, the rule group named like the table runs, with the run type as variant. A row names other rule groups. Rows add up;
+the same group and variant in any upper / lower case runs once. Bind one variant of a rule group per table and run type (or
+`*`): GRE keeps only the last variant's results current for a batch (`validate-config` warns `RULE_BINDING_VARIANTS`).
 
 | Column | Required | Values | What it is for |
 |---|---|---|---|
 | `Project_Cd` | Yes | A project | |
 | `Table_Nm` | Yes | A table or `*` | |
-| `Src_ID` | Yes | `*` | Rules run per batch, for all its sources |
+| `Src_ID` | Yes | `*` | Rules run per batch, for all its sources. Another value is never used; `validate-config` gives the ERROR `RULE_BINDING_SOURCE` |
 | `Run_Ty` | Default `*` | A run type or `*` | |
 | `Gre_Rule_Group` | Yes | As defined in GRE | Rule group to run |
 | `Gre_Rule_Variant` | Yes | As defined in GRE, or `*` | Variant. `*` = all |
@@ -592,8 +594,10 @@ The batch ID and run type always win over the same keys in these settings. The t
 
 | Result | `Rules_Stat` | Event |
 |---|---|---|
-| All rules passed | `PASSED` (`PASSED_WITH_WARNINGS` in ANNOTATE mode) | `FILE_RULES_PASSED` |
-| A rule failed | `FAILED` | `FILE_RULES_FAILED`, `RULES_VALIDATION_FAILED` (emailed) |
+| All rules passed | `PASSED` | `FILE_RULES_PASSED` |
+| All passed, some with a warning (a GRE rule of severity WARN over its threshold) | `PASSED_WITH_WARNINGS` | `FILE_RULES_PASSED`, with the warned rules |
+| A rule failed | `FAILED` | `FILE_RULES_FAILED`, `RULES_VALIDATION_FAILED` (emailed), with the failed rules (and any warned ones) |
+| A rule failed, `FILE_RULES_MODE` = `ANNOTATE` | `PASSED_WITH_WARNINGS` | `FILE_RULES_PASSED`, the failed rules listed as warnings (not emailed) |
 | No active rules, or no data rows | `SKIPPED` | – |
 | GRE could not run | `ERROR`, runs again the next time the batch is handed on or named | `RULES_ENGINE_TECHNICAL_FAILURE` (emailed) |
 

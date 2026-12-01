@@ -1,6 +1,6 @@
 # Government Regulatory Batch Framework – Test Cases (Airflow / Teradata)
 
-**Version:** framework 0.3.89. **Environment:** CMSUNIV DEV (`HSABC_DEV`, `CMSUNIV_FILELAND_DEV_T`,
+**Version:** framework 0.3.90. **Environment:** CMSUNIV DEV (`HSABC_DEV`, `CMSUNIV_FILELAND_DEV_T`,
 `CMSUNIV_STAGE_DEV_T`, `CMSUNIV_CORE_DEV_T`, `EXPORT_FEED_DEV_T`, NAS `chs_dms/Dev/OSS_Inbound/External/CMSUNIV`).
 Run types `DLY`, `WKLY`, `MNT`, `IN1`, `CMS`. Replace dates, batch IDs and sources with the ones of your run.
 
@@ -45,7 +45,7 @@ Run types `DLY`, `WKLY`, `MNT`, `IN1`, `CMS`. Replace dates, batch IDs and sourc
 
 | # | Item | How to check |
 |---|---|---|
-| P1 | Framework 0.3.89 and `rules_engine` deployed in the DAGs folder; the 11 CMS Universe DAGs (`GOVT_RGLTRY_CMS_UNIVERSE_*`) visible, no import errors | Airflow UI → DAGs; Browse → DAG import errors empty |
+| P1 | Framework 0.3.90 and `rules_engine` deployed in the DAGs folder; the 11 CMS Universe DAGs (`GOVT_RGLTRY_CMS_UNIVERSE_*`) visible, no import errors | Airflow UI → DAGs; Browse → DAG import errors empty |
 | P2 | Metadata tables from `sql/schema.sql` exist in `HSABC_DEV` (20 tables) | Q12 |
 | P3 | CMSUNIV configuration loaded (`examples/cmsuniv_setup.sql`), run types `DLY` / `WKLY` | `SELECT Run_Ty, Sched_Cd, SLA_Days FROM HSABC_DEV.GOVT_RGLTRY_RunType;` |
 | P4 | Staging and core tables created; feed tables `EXPORT_FEED_DEV_T.SDO_CMSUNIV_*` exist with `Btch_ID` and `Src_Data_Key` | `SHOW TABLE` on a few |
@@ -374,6 +374,10 @@ Runs after EXPORT_LOAD, for the batches it exported (or trigger FILE_RULES with 
 | RU-26 | Tokens in any case | Rule with `'{BTCH_ID}'`, `'$Batch_Id'`, `'{RUN_TYPE}'` | All replaced with the batch's values; no `Unresolved parameter token` |
 | RU-27 | Scope filter | Variable `"scope_filters": {"source": "Src_ID"}`, trigger `{"batch": "<B>", "source": "51"}` | `Src_ID=51 (scope)` in the log; with `"source": "51,52"` the batch is `ERROR`: `give one` |
 | RU-28 | Rule group case | `gre_rules.rule_group` `cdag2`, binding / table `CDAG2` | Rules found and run; the rerun marks the earlier results `N` |
+| RU-29 | GRE warning | One rule with severity `WARN` over its threshold, the others pass | `Rules_Stat` `PASSED_WITH_WARNINGS`; `FILE_RULES_PASSED` detail `warnings: <group>:<rule_id>`; nothing emailed |
+| RU-30 | Warning and failure | RU-29 plus one failing `ERROR`-severity rule, `GATE` | `FAILED`; detail `failed rules: … ; warnings: …`; emailed |
+| RU-31 | Binding for one source | `GOVT_RGLTRY_RuleBinding` row with `Src_ID` `51` | `validate-config` ERROR `RULE_BINDING_SOURCE`; FILE_RULES does not use the row |
+| RU-32 | Two variants of one group | Bindings `G`/`A` and `G`/`B` for the same table and run type; also `G`/`a` and `g`/`A` | `validate-config` WARNING `RULE_BINDING_VARIANTS` for `A, B`; `G`/`a` and `g`/`A` run once |
 
 ---
 
@@ -535,7 +539,7 @@ test folders. Trigger `GOVT_RGLTRY_CMS_UNIVERSE_FILE_MOVE` and look at the folde
 | SL | 15 | | | | | |
 | OV | 8 | | | | | |
 | EX | 24 | | | | | |
-| RU | 28 | | | | | |
+| RU | 32 | | | | | |
 | CL | 10 | | | | | |
 | NT | 5 | | | | | |
 | AF | 25 | | | | | |

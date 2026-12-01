@@ -396,11 +396,12 @@ class CallableRuleEngine(RuleEngine):
             log.exception("rule engine technical failure")
             return RuleOutcome(ERROR, error=str(e))
         failed = [r["rule_ref"] for r in results if not r.get("passed")]
+        warned = [r["rule_ref"] for r in results if r.get("passed") and r.get("warned")]
         if not failed:
-            return RuleOutcome(PASSED, rules_run=len(results))
+            return RuleOutcome(PASSED_WITH_WARNINGS if warned else PASSED, warned_rules=warned, rules_run=len(results))
         if mode == "GATE":
-            return RuleOutcome(FAILED, failed_rules=failed, rules_run=len(results))
-        return RuleOutcome(PASSED_WITH_WARNINGS, warned_rules=failed, rules_run=len(results))
+            return RuleOutcome(FAILED, failed_rules=failed, warned_rules=warned, rules_run=len(results))
+        return RuleOutcome(PASSED_WITH_WARNINGS, warned_rules=failed + warned, rules_run=len(results))
 
 
 class NoRulesEngine(RuleEngine):

@@ -553,7 +553,8 @@ class RulesRunner:
                 return
             self._set(loads, outcome.status)
             if not outcome.passed:
-                detail = "failed rules: " + ", ".join(outcome.failed_rules)
+                detail = "failed rules: " + ", ".join(outcome.failed_rules) + (
+                    "; warnings: " + ", ".join(outcome.warned_rules) if outcome.warned_rules else "")
                 self._events(loads, "FILE_RULES_FAILED", detail)
                 self.logger.audit("RULES_VALIDATION_FAILED", description=detail, **ctx)
                 s.failed.append(btch_id)
@@ -645,7 +646,7 @@ def run_gre(conn, rule_group: str, rule_variant: str, run_params: dict) -> list:
     if not meta_db:
         raise RuntimeError("GRE_META_DB is not set")
     run_rules = _run_rules()
-    null = getattr(sys.modules.get("rules_engine.db_ops"), "SQL_NULL", None)
+    from rules_engine.db_ops import SQL_NULL as null
     btch_id, run_ty = run_params.get("btch_id"), run_params.get("run_ty")
     fixed = {**{k: btch_id for k in BATCH_TOKENS}, **{k: run_ty for k in RUN_TYPE_TOKENS}}
     configured_run, configured_text = _configured("GRE_RUN_PARAMS"), _configured("GRE_TEXT_PARAMS")
@@ -702,4 +703,5 @@ def run_gre(conn, rule_group: str, rule_variant: str, run_params: dict) -> list:
     errors = [r["rule_id"] for r in rows if r["status"] not in (*PASSING, "FAIL")]
     if errors:
         raise RuntimeError(f"GRE rule_group {rule_group}: rule(s) {errors} ended in error")
-    return [{"rule_ref": f"{rule_group}:{r['rule_id']}", "passed": r["status"] in PASSING} for r in rows]
+    return [{"rule_ref": f"{rule_group}:{r['rule_id']}", "passed": r["status"] in PASSING, "warned": r["status"] == "WARN"}
+            for r in rows]

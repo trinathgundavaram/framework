@@ -706,12 +706,12 @@ Runs the GRE data quality rules on the batches EXPORT_LOAD hands on: the batch I
 | GRE tables \({{gre_results}}, {{gre_exceptions}} …) | Write \(by GRE) | Rule results per batch. {{run_key}} = {{Btch_ID}} |
 
 h4. GOVT_RGLTRY_RuleBinding \(optional)
-Without a row, the rule group named like the table runs, with the run type as variant. A row names other rule groups. Rows add up.
+Without a row, the rule group named like the table runs, with the run type as variant. A row names other rule groups. Rows add up; the same group and variant in any upper / lower case runs once. Bind one variant of a rule group per table and run type \(or {{\*}}): GRE keeps only the last variant's results current for a batch \({{validate-config}} warns {{RULE_BINDING_VARIANTS}}).
 
 || Column || Required || Values || What it is for ||
 | {{Project_Cd}} | Yes | A project |  |
 | {{Table_Nm}} | Yes | A table or {{\*}} |  |
-| {{Src_ID}} | Yes | {{\*}} | Rules run per batch, for all its sources |
+| {{Src_ID}} | Yes | {{\*}} | Rules run per batch, for all its sources. Another value is never used; {{validate-config}} gives the ERROR {{RULE_BINDING_SOURCE}} |
 | {{Run_Ty}} | Default {{\*}} | A run type or {{\*}} |  |
 | {{Gre_Rule_Group}} | Yes | As defined in GRE | Rule group to run |
 | {{Gre_Rule_Variant}} | Yes | As defined in GRE, or {{\*}} | Variant. {{\*}} = all |
@@ -735,8 +735,10 @@ What is passed to GRE for each batch:
 The batch ID and run type always win over the same keys in these settings. The task log shows every filter and where it came from, for example {{Plan_Cd=H1234 \(Variable), Src_ID=51 \(scope), Btch_ID=<batch> \(batch), Run_Ty=MNT \(run type)}}.
 
 || Result || {{Rules_Stat}} || Event ||
-| All rules passed | {{PASSED}} \({{PASSED_WITH_WARNINGS}} in ANNOTATE mode) | {{FILE_RULES_PASSED}} |
-| A rule failed | {{FAILED}} | {{FILE_RULES_FAILED}}, {{RULES_VALIDATION_FAILED}} \(emailed) |
+| All rules passed | {{PASSED}} | {{FILE_RULES_PASSED}} |
+| All passed, some with a warning \(a GRE rule of severity WARN over its threshold) | {{PASSED_WITH_WARNINGS}} | {{FILE_RULES_PASSED}}, with the warned rules |
+| A rule failed | {{FAILED}} | {{FILE_RULES_FAILED}}, {{RULES_VALIDATION_FAILED}} \(emailed), with the failed rules \(and any warned ones) |
+| A rule failed, {{FILE_RULES_MODE}} = {{ANNOTATE}} | {{PASSED_WITH_WARNINGS}} | {{FILE_RULES_PASSED}}, the failed rules listed as warnings \(not emailed) |
 | No active rules, or no data rows | {{SKIPPED}} | – |
 | GRE could not run | {{ERROR}}, runs again the next time the batch is handed on or named | {{RULES_ENGINE_TECHNICAL_FAILURE}} \(emailed) |
 
@@ -1041,7 +1043,7 @@ h3. Framework settings \({{"settings": \{...\}}})
 | {{FASTLOAD_MIN_BYTES}} | {{100000000}} | File size from which {{AUTO}} uses FastLoad |
 | {{INSERT_BATCH_ROWS}}, {{INSERT_BATCH_BYTES}} | {{2000}}, {{500000}} | Rows / bytes per insert batch |
 | {{RULE_ENGINE}} | {{gre}} | {{gre}} or {{none}} \(no rules) |
-| {{FILE_RULES_MODE}} | {{GATE}} | {{GATE}} = a failed rule gives {{FAILED}}. {{ANNOTATE}} = {{PASSED_WITH_WARNINGS}} |
+| {{FILE_RULES_MODE}} | {{GATE}} | {{GATE}} = a failed rule gives {{FAILED}}. {{ANNOTATE}} = a failed rule gives {{PASSED_WITH_WARNINGS}} |
 | {{RELEASE_TIME}} | None | {{HH:MM}}: on the close date, export or pull only from that time |
 | {{LOCK_TIMEOUT_SECONDS}} | {{300}} | Seconds a step waits for a busy batch or export table before that batch fails |
 | {{LOCK_MODE}} | {{SESSION}} | {{SESSION}}: a lock goes with the run that holds it. {{TABLE}}: committed lock rows that expire after {{LOCK_TTL_MINUTES}}. Use the same value in every Variable; not taken from a trigger |
