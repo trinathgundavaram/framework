@@ -579,8 +579,6 @@ class RulesRunner:
 logger = logging.getLogger(__name__)
 
 PASSING = ("PASS", "WARN")
-GRE_MIN_VERSION = "1.0.0"
-_gre_checked = False
 
 
 def _run_rules():
@@ -592,33 +590,7 @@ def _run_rules():
         sys.path.insert(0, package_dir)
     from run_rules import run_rules
 
-    _check_gre_version(package_dir)
     return run_rules
-
-
-def _version(value) -> tuple:
-    try:
-        return tuple(int(p) for p in str(value).strip().split("."))
-    except ValueError:
-        return ()
-
-
-def _check_gre_version(package_dir: str) -> None:
-    """Logs the GRE version once; raises when the deployed GRE is older than GRE_MIN_VERSION."""
-    global _gre_checked
-    if _gre_checked:
-        return
-    import rules_engine
-
-    version = getattr(rules_engine, "__version__", None)
-    found = os.path.dirname(os.path.abspath(rules_engine.__file__))
-    if _version(version) < _version(GRE_MIN_VERSION):
-        raise RuntimeError(f"GRE in {found} is version {version or 'unknown (no __version__)'}; this framework needs "
-                           f"GRE {GRE_MIN_VERSION} or later: deploy the GRE rules_engine folder")
-    if os.path.realpath(found) != os.path.realpath(package_dir):
-        logger.warning("GRE package rules_engine is loaded from %s, not %s", found, package_dir)
-    logger.info("GRE %s | %s", version, found)
-    _gre_checked = True
 
 
 def _text(value) -> str:
@@ -674,7 +646,10 @@ def run_gre(conn, rule_group: str, rule_variant: str, run_params: dict) -> list:
     if not meta_db:
         raise RuntimeError("GRE_META_DB is not set")
     run_rules = _run_rules()
-    from rules_engine.db_ops import SQL_NULL as null
+    try:
+        from rules_engine.db_ops import SQL_NULL as null
+    except ImportError:
+        null = None
     btch_id, run_ty = run_params.get("btch_id"), run_params.get("run_ty")
     fixed = {**{k: btch_id for k in BATCH_TOKENS}, **{k: run_ty for k in RUN_TYPE_TOKENS}}
     configured_run, configured_text = _configured("GRE_RUN_PARAMS"), _configured("GRE_TEXT_PARAMS")

@@ -66,8 +66,7 @@ airflow_resources/                (not deployed with the DAGs)
    | `FILE_RULES` | `GOVT_RGLTRY_CMS_UNIVERSE_FILE_RULES` | `govt_rgltry_cms_universe_file_rules_config_var` |
    | `FILE_MOVE` (standalone, below) | `GOVT_RGLTRY_CMS_UNIVERSE_FILE_MOVE` | `govt_rgltry_cms_universe_file_move_config_var` |
 
-   FILE_RULES calls the GRE code in `<dags>/rules_engine` (the `airflow/rules_engine` folder of the GRE repository;
-   framework 0.3.91 needs GRE 1.0.0 or later, the `__version__` in its `__init__.py`; the FILE_RULES log shows `GRE <version> | <folder>`)
+   FILE_RULES calls the GRE code in `<dags>/rules_engine` (the `airflow/rules_engine` folder of the GRE repository)
    and runs in the Airflow pool `gre_rules`: create it once with 1 slot (Admin → Pools). EXPORT_LOAD starts it and
    waits for it in deferred mode, which needs the Airflow triggerer. The admin commands run from the command line
    (below).
